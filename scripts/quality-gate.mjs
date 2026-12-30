@@ -972,10 +972,16 @@ export function formatMarkdownSummary(report) {
   appendWarnings(lines, report);
   appendTestResults(lines, report);
   appendPluginCounts(lines, report);
-  appendFindings(lines, report.blockingFindings, 'Blocking Findings', 25,
-    n => `Showing first 25 of ${n} blocking findings. Inspect the uploaded SARIF artifact for the complete list.`);
-  appendFindings(lines, report.advisoryFindings, 'Advisory Findings (Top 15)', 15,
-    n => `Showing first 15 of ${n} advisory findings.`);
+  appendFindings(lines, report.blockingFindings, {
+    title: 'Blocking Findings',
+    limit: 25,
+    more: n => `Showing first 25 of ${n} blocking findings. Inspect the uploaded SARIF artifact for the complete list.`,
+  });
+  appendFindings(lines, report.advisoryFindings, {
+    title: 'Advisory Findings (Top 15)',
+    limit: 15,
+    more: n => `Showing first 15 of ${n} advisory findings.`,
+  });
   appendComplexity(lines, report.metrics);
   return lines.join('\n');
 }
@@ -1063,11 +1069,11 @@ function appendPluginCounts(lines, report) {
   }
 }
 
-function appendFindings(lines, findings, title, limit, more) {
+function appendFindings(lines, findings, { title, limit, more }) {
   if (!findings.length) return;
   lines.push(`### ${title}`, '', '| Location | Rule | Level | Message |', '|---|---|---|---|');
   for (const item of findings.slice(0, limit)) {
-    const loc = item.file ? `${item.file}${item.line ? `:${item.line}` : ''}` : '-';
+    const loc = item.file && item.line ? `${item.file}:${item.line}` : item.file || '-';
     lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
   }
   if (findings.length > limit) lines.push('', `_${more(findings.length)}_`);
