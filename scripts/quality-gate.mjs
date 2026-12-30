@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 const SECRET_PLUGINS = new Set(['gitleaks', 'trufflehog']);
@@ -199,55 +200,41 @@ function isSecretFinding(plugin, ruleId, categories) {
   return false;
 }
 
-export function parseMetricsOutput(rawText, topN = 10, maxCyclomatic = null) {
-  const text = stripBomAndDecode(rawText || '');
-  const lines = text.split(/\r?\n/);
-  const functions = [];
-  let currentFile = null;
-  let inFunctionTable = false;
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) {
-      inFunctionTable = false;
-      continue;
+// Qlty 0.672.0 emits ANSI even to a file. A function-free run has empty stdout.
+function readMetricRows(rawText) {
+  if (rawText == null) throw new Error('Missing qlty metrics report.');
+  const text = stripVTControlCharacters(stripBomAndDecode(rawText));
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const rows = [];
+  let index = 0;
+  while (index < lines.length) {
+    const file = lines[index++];
+    const header = lines[index++]?.replace(/\s+/g, '').toLowerCase();
+    if (header !== 'function|fields|cyclo|cognitive|lines|loc') {
+      throw new Error('Invalid qlty metrics header.');
     }
-
-    if (/^function\s*\|\s*fields\s*\|\s*cyclo\s*\|\s*cognitive\s*\|\s*lines\s*\|\s*loc$/i.test(line)) {
-      inFunctionTable = true;
-      continue;
+    if (/^-+\+-+/.test(lines[index])) index++;
+    const start = rows.length;
+    while (lines[index]?.includes('|')) {
+      rows.push(parseMetricRow(file, lines[index++]));
     }
-    if (/^-+\+-+/.test(line)) {
-      continue;
-    }
-
-    if (inFunctionTable && line.includes('|')) {
-      const parts = line.split('|').map((part) => part.trim());
-      if (parts.length >= 6) {
-        const cyclo = Number.parseInt(parts[2], 10);
-        const cognitive = Number.parseInt(parts[3], 10);
-        const totalLines = Number.parseInt(parts[4], 10);
-        const loc = Number.parseInt(parts[5], 10);
-        if (Number.isFinite(cyclo) && Number.isFinite(cognitive)) {
-          functions.push({
-            file: currentFile || '(unknown)',
-            name: parts[0],
-            cyclo,
-            cognitive,
-            lines: Number.isFinite(totalLines) ? totalLines : 0,
-            loc: Number.isFinite(loc) ? loc : 0,
-          });
-        }
-      }
-      continue;
-    }
-
-    if (!line.includes('|') && !line.startsWith('[') && !line.startsWith('Computing')) {
-      currentFile = line;
-      inFunctionTable = false;
-    }
+    if (rows.length === start) throw new Error('Truncated qlty metrics table.');
   }
+  return rows;
+}
 
+function parseMetricRow(file, line) {
+  const cells = line.split('|').map((cell) => cell.trim());
+  const numbers = cells.splice(-5);
+  if (!cells.length || !numbers.every((n) => /^\d+$/.test(n))) {
+    throw new Error('Invalid qlty metrics row.');
+  }
+  const [, cyclo, cognitive, lines, loc] = numbers.map(Number);
+  return { file, name: cells.join('|'), cyclo, cognitive, lines, loc };
+}
+
+export function parseMetricsOutput(rawText, topN = 10, maxCyclomatic = null) {
+  const functions = readMetricRows(rawText);
   functions.sort((a, b) => (b.cognitive - a.cognitive) || (b.cyclo - a.cyclo) || (b.loc - a.loc));
   const cyclomaticLimit = Number.isFinite(maxCyclomatic) ? maxCyclomatic : null;
   const cyclomaticViolations = cyclomaticLimit !== null
@@ -258,6 +245,7 @@ export function parseMetricsOutput(rawText, topN = 10, maxCyclomatic = null) {
 
   return {
     totalFunctions: functions.length,
+    functionFiles: [...new Set(functions.map((item) => item.file))],
     overCyclo10: functions.filter((fn) => fn.cyclo > 10).length,
     overCognitive15: functions.filter((fn) => fn.cognitive > 15).length,
     maxCyclomatic: cyclomaticLimit,
@@ -429,42 +417,61 @@ export function mergeCoverageMaps(parsedReports) {
   };
 }
 
-export function parseUnifiedDiffAddedLines(diffText, workspaceRoot = '') {
-  const text = stripBomAndDecode(diffText || '');
-  const addedByFile = new Map();
-  let currentFile = null;
+function diffLineKind(line = '') {
+  if (line.startsWith('\\ ')) return null; // "No newline at end of file"
+  if (!['+', '-', ' '].includes(line[0])) throw new Error('Incomplete diff hunk.');
+  return line[0];
+}
 
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith('+++ ')) {
-      const target = line.slice(4).trim();
-      if (target === '/dev/null') {
-        currentFile = null;
-      } else {
-        const cleaned = target.replace(/^b\//, '');
-        currentFile = normalizeRepoPath(cleaned, workspaceRoot);
-        if (currentFile && !addedByFile.has(currentFile)) {
-          addedByFile.set(currentFile, new Set());
-        }
-      }
-      continue;
-    }
-
-    if (currentFile && line.startsWith('@@ ')) {
-      const hunkMatch = line.match(/\+(\d+)(?:,(\d+))?/);
-      if (hunkMatch) {
-        const start = Number.parseInt(hunkMatch[1], 10);
-        const count = hunkMatch[2] === undefined ? 1 : Number.parseInt(hunkMatch[2], 10);
-        if (Number.isInteger(start) && Number.isInteger(count) && count > 0) {
-          const lineSet = addedByFile.get(currentFile);
-          for (let nr = start; nr < start + count; nr++) {
-            lineSet.add(nr);
-          }
-        }
-      }
+function readHunk(lines, index, added) {
+  const header = lines[index].match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+  if (!header) throw new Error('Invalid diff hunk header.');
+  const [, oldLength = 1, start, newLength = 1] = header;
+  let oldCount = Number(oldLength);
+  let lineNumber = Number(start);
+  let newCount = Number(newLength);
+  while (oldCount > 0 || newCount > 0) {
+    const kind = diffLineKind(lines[++index]);
+    if (!kind) continue;
+    if (kind === '+') added.add(lineNumber);
+    if (kind !== '+') oldCount--;
+    if (kind !== '-') {
+      newCount--;
+      lineNumber++;
     }
   }
+  if (oldCount || newCount) throw new Error('Inconsistent diff hunk counts.');
+  return index;
+}
 
-  return addedByFile;
+function diffTarget(line, workspaceRoot) {
+  const target = line.slice(4).trim();
+  return target === '/dev/null' ? null : normalizeRepoPath(target.replace(/^b\//, ''), workspaceRoot);
+}
+
+export function parseUnifiedDiffAddedLines(diffText, workspaceRoot = '') {
+  const text = stripBomAndDecode(diffText);
+  const lines = text.split(/\r?\n/);
+  const files = new Map();
+  let currentFile;
+  let sawHunk = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('+++ ')) {
+      currentFile = diffTarget(line, workspaceRoot);
+      if (!files.has(currentFile)) files.set(currentFile, new Set());
+    } else if (line.startsWith('@@')) {
+      if (currentFile === undefined) throw new Error('Missing diff file header.');
+      i = readHunk(lines, i, files.get(currentFile));
+      sawHunk = true;
+    }
+  }
+  files.delete(null); // Deleted files have no lines on the new side.
+  // Renames, mode changes, empty files and binary files may have no hunks.
+  if (text.trim() && !sawHunk && !/^(?:rename to |copy to |new (?:file )?mode |deleted file mode |Binary files |GIT binary patch)/m.test(text)) {
+    throw new Error('Unrecognized diff format.');
+  }
+  return files;
 }
 
 function findCoverageForDiffFile(diffFile, coverageFilesMap) {
@@ -499,7 +506,7 @@ export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
     }
   }
 
-  const totalPct = totalLinesFound > 0 ? roundPct((totalLinesHit / totalLinesFound) * 100) : null;
+  const totalPct = totalLinesFound > 0 ? (100 * totalLinesHit) / totalLinesFound : null;
 
   let diffLinesFound = 0;
   let diffLinesHit = 0;
@@ -521,7 +528,7 @@ export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
     }
   }
 
-  const diffPct = diffLinesFound > 0 ? roundPct((diffLinesHit / diffLinesFound) * 100) : null;
+  const diffPct = diffLinesFound > 0 ? (100 * diffLinesHit) / diffLinesFound : null;
 
   return {
     formats: mergedCoverage?.formats || [],
@@ -536,71 +543,70 @@ export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
   };
 }
 
-function roundPct(value) {
-  return Math.round(value * 100) / 100;
+function displayCoverage(pct, min) {
+  const formatted = pct.toFixed(2);
+  return pct < min && Number(formatted) >= min ? `<${min}%` : `${formatted}%`;
+}
+
+function emptySuite(attrs = {}) {
+  return { attrs, suites: 0, total: 0, failures: 0, errors: 0, skipped: 0 };
+}
+
+function junitCounter(suite, key) {
+  const fallback = key === 'skipped' ? suite.attrs.disabled : 0;
+  const count = Number(suite.attrs[key] ?? fallback ?? 0);
+  return count < 0 ? NaN : Math.max(suite[key], count);
+}
+
+function validSuiteCount(suite, total) {
+  return Number.isSafeInteger(total) && total >= 0 && !suite.openCase
+    && (!suite.total || suite.total === total);
+}
+
+// <testsuite> can contain both direct test cases and child suites. The parent's
+// counters include those descendants. Use its total only for summary-only XML.
+function finishSuite(parent, suite) {
+  const total = Number(suite.attrs.tests ?? suite.total);
+  if (!validSuiteCount(suite, total)) return false;
+  parent.suites += suite.suites || 1;
+  parent.total += total;
+  for (const key of ['failures', 'errors', 'skipped']) {
+    const result = junitCounter(suite, key);
+    if (!Number.isSafeInteger(result) || result > total) return false;
+    parent[key] += result;
+  }
+  return true;
+}
+
+function applyJunitTag(stack, [, closing, tag, attrs, selfClosing]) {
+  const current = stack.at(-1);
+  if (tag.startsWith('testsuite')) {
+    if (!closing) stack.push({ ...emptySuite(parseXmlAttrs(attrs)), tag });
+    if (!closing && !selfClosing) return true;
+    const suite = stack.pop();
+    return suite.tag === tag && finishSuite(stack.at(-1), suite);
+  }
+  if (tag === 'testcase') {
+    if (Boolean(current.openCase) !== Boolean(closing)) return false;
+    current.openCase = !closing && !selfClosing;
+  }
+  if (!closing) {
+    const key = { testcase: 'total', failure: 'failures', error: 'errors', skipped: 'skipped' }[tag];
+    current[key]++;
+  }
+  return true;
 }
 
 export function parseJunitXml(rawContent) {
-  const text = stripBomAndDecode(rawContent || '').trim();
-  if (!text || !/<testsuite(?:s)?\b/i.test(text)) {
-    return null;
+  const text = stripBomAndDecode(rawContent || '').replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, '');
+  const stack = [emptySuite()];
+  const tags = /<(\/?)(testsuites?|testcase|failure|error|skipped)\b((?:"[^"]*"|'[^']*'|[^'"><])*?)(\/?)>/g;
+  for (const match of text.matchAll(tags)) {
+    if (!applyJunitTag(stack, match)) return null;
   }
-
-  // Prefer leaf <testsuite> tags to avoid double counting <testsuites> aggregates.
-  const suiteMatches = [...text.matchAll(/<testsuite\b([^>]*)(?:\/>|>)/gi)];
-  let total = 0;
-  let failures = 0;
-  let errors = 0;
-  let skipped = 0;
-  let suitesCount = 0;
-
-  if (suiteMatches.length > 0) {
-    for (const match of suiteMatches) {
-      const attrs = parseXmlAttrs(match[1]);
-      if (attrs.tests !== undefined) {
-        suitesCount++;
-        total += Number.parseInt(attrs.tests, 10) || 0;
-        failures += Number.parseInt(attrs.failures ?? '0', 10) || 0;
-        errors += Number.parseInt(attrs.errors ?? '0', 10) || 0;
-        skipped += Number.parseInt(attrs.skipped ?? attrs.disabled ?? '0', 10) || 0;
-      }
-    }
-  }
-
-  if (suitesCount === 0) {
-    const rootMatch = text.match(/<testsuites\b([^>]*)>/i);
-    if (rootMatch) {
-      const attrs = parseXmlAttrs(rootMatch[1]);
-      if (attrs.tests !== undefined) {
-        suitesCount = 1;
-        total = Number.parseInt(attrs.tests, 10) || 0;
-        failures = Number.parseInt(attrs.failures ?? '0', 10) || 0;
-        errors = Number.parseInt(attrs.errors ?? '0', 10) || 0;
-        skipped = Number.parseInt(attrs.skipped ?? attrs.disabled ?? '0', 10) || 0;
-      }
-    }
-  }
-
-  if (suitesCount === 0) {
-    const testcases = [...text.matchAll(/<testcase\b[^>]*?(?:\/>|>[\s\S]*?<\/testcase>)/gi)];
-    if (testcases.length === 0) return null;
-    suitesCount = 1;
-    total = testcases.length;
-    for (const tc of testcases) {
-      if (/<failure\b/i.test(tc[0])) failures++;
-      else if (/<error\b/i.test(tc[0])) errors++;
-      else if (/<skipped\b/i.test(tc[0])) skipped++;
-    }
-  }
-
-  return {
-    suites: suitesCount,
-    total,
-    failures,
-    errors,
-    skipped,
-    passed: Math.max(0, total - failures - errors - skipped),
-  };
+  const [{ suites, total, failures, errors, skipped }] = stack;
+  if (!suites || stack.length !== 1) return null;
+  return { suites, total, failures, errors, skipped, passed: Math.max(0, total - failures - errors - skipped) };
 }
 
 export function discoverTestReports(rootDir, workspaceRoot = '') {
@@ -660,7 +666,7 @@ export function mergeJunitReports(reports) {
     agg.errors += r.errors || 0;
     agg.skipped += r.skipped || 0;
   }
-  return agg;
+  return { ...agg, executed: Math.max(0, agg.total - agg.skipped) };
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +709,81 @@ export function classifyFinding(finding, options = {}) {
   return { blocking: false, reason: `non-blocking ${finding.level} finding` };
 }
 
+function effectiveLimits(input) {
+  const strict = input.enforcement === 'strict' && input.coverageMode === 'required';
+  const floor = (value, minimum) => strict ? Math.max(value ?? 0, minimum) : value ?? null;
+  return {
+    maxCyclomatic: strict ? Math.min(input.maxCyclomatic ?? 10, 10) : input.maxCyclomatic ?? null,
+    minCoverageTotal: floor(input.minCoverageTotal, 90),
+    minCoverageDiff: floor(input.minCoverageDiff, 95),
+    minTests: floor(input.minTests, 1),
+    allowSkippedTests: !strict && input.allowSkippedTests !== false,
+  };
+}
+
+// The CI runs metrics --functions --exclude-tests. Match the complete set of
+// measured files, not just the top ten hotspots. Preserve JVM package paths.
+function missingCoverage(input, metrics, diff, merged) {
+  if (input.enforcement !== 'strict' || !diff || !metrics) return [];
+  const paths = metrics.functionFiles.map((file) => normalizeRepoPath(file, input.workspaceRoot));
+  return paths.filter((file) => diff.get(file)?.size && !findCoverageForDiffFile(file, merged.files)?.size);
+}
+
+function readCoverageDiff(input, systemErrors) {
+  if (input.scope === 'full') return null;
+  if (input.enforcement === 'strict' && !stripBomAndDecode(input.diffRaw).trim()) {
+    systemErrors.push('Diff do PR ausente. Não foi possível validar a cobertura de código novo.');
+    return null;
+  }
+  try {
+    return parseUnifiedDiffAddedLines(input.diffRaw, input.workspaceRoot);
+  } catch (error) {
+    systemErrors.push(error.message);
+    return null;
+  }
+}
+
+function checkCoverage(input, metrics, limits, systemErrors, violations) {
+  const { minCoverageTotal: total, minCoverageDiff: diff } = limits;
+  const merged = mergeCoverageMaps(input.coverageReports);
+  const changed = readCoverageDiff(input, systemErrors);
+  const result = computeCoverageMetrics(merged, changed);
+  result.thresholds = { total, diff };
+  const blocking = input.enforcement !== 'report-only';
+  if (!result.totalLinesFound) {
+    systemErrors.push('Relatório de cobertura encontrado, mas com 0 linhas instrumentadas.');
+  } else if (total !== null && result.totalPct < total) {
+    violations.push({
+      category: 'coverage-total', blocking,
+      message: `Cobertura geral (${displayCoverage(result.totalPct, total)}) abaixo do mínimo exigido (${total}%).`,
+    });
+  }
+  if (input.scope === 'full' || diff === null) return result;
+  if (!changed) {
+    result.diffUnavailable = true;
+    return result;
+  }
+
+  const missing = missingCoverage(input, metrics, changed, merged);
+  if (missing.length) {
+    violations.push({
+      category: 'coverage-diff', blocking,
+      message: `Arquivos alterados com funções medidas pelo Qlty e sem cobertura no relatório (${missing.length}): ${missing.slice(0, 10).join(', ')}.`,
+    });
+  }
+  const reason = diffCoverageFailure(result, diff, input.diffFailOnEmpty);
+  if (reason) violations.push({ category: 'coverage-diff', blocking, message: reason });
+  return result;
+}
+
+function diffCoverageFailure(result, diff, failOnEmpty) {
+  if (result.diffLinesFound === 0) {
+    return failOnEmpty ? 'Nenhuma linha executável alterada correspondeu à cobertura (QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY=true).' : null;
+  }
+  if (result.diffPct >= diff) return null;
+  return `Cobertura de código novo (${displayCoverage(result.diffPct, diff)}) abaixo do mínimo exigido (${diff}%) em ${result.diffLinesFound} linha(s) executável(is) alterada(s).`;
+}
+
 export function evaluateQualityGate(input) {
   const scope = input.scope || 'pr';
   const enforcement = input.enforcement || 'standard';
@@ -710,13 +791,9 @@ export function evaluateQualityGate(input) {
     (input.advisoryPlugins || []).map((item) => String(item).trim().toLowerCase()).filter(Boolean),
   );
   const blockSmells = Boolean(input.blockSmells);
-  const maxCyclomatic = Number.isFinite(input.maxCyclomatic) ? input.maxCyclomatic : null;
   const coverageMode = input.coverageMode || 'none';
-  const minCoverageTotal = Number.isFinite(input.minCoverageTotal) ? input.minCoverageTotal : null;
-  const minCoverageDiff = Number.isFinite(input.minCoverageDiff) ? input.minCoverageDiff : null;
-  const minTests = Number.isFinite(input.minTests) ? input.minTests : null;
-  const allowSkippedTests = input.allowSkippedTests !== false;
-  const diffFailOnEmpty = Boolean(input.diffFailOnEmpty);
+  const limits = effectiveLimits(input);
+  const { maxCyclomatic, minTests, allowSkippedTests } = limits;
 
   const systemErrors = [];
   const gateViolations = [];
@@ -761,8 +838,12 @@ export function evaluateQualityGate(input) {
     if (input.metricsExit !== 0) {
       systemErrors.push(`qlty metrics failed with exit code ${input.metricsExit ?? 'missing'}.`);
     } else {
-      metrics = parseMetricsOutput(input.metricsRaw || '', 10, maxCyclomatic);
-      if (maxCyclomatic !== null && metrics.cyclomaticViolations.length > 0) {
+      try {
+        metrics = parseMetricsOutput(input.metricsRaw, 10, maxCyclomatic);
+      } catch (error) {
+        systemErrors.push(error.message);
+      }
+      if (metrics?.cyclomaticViolations.length > 0) {
         const blocking = enforcement !== 'report-only';
         gateViolations.push({
           category: 'cyclomatic',
@@ -787,43 +868,7 @@ export function evaluateQualityGate(input) {
         'A esteira precisa ser corrigida: QLTY_COVERAGE_MODE=required, mas nenhum relatório de cobertura (LCOV, JaCoCo XML ou Cobertura XML) foi encontrado.',
       );
     } else {
-      const mergedCov = mergeCoverageMaps(coverageReports);
-      const diffAdded = input.diffRaw
-        ? parseUnifiedDiffAddedLines(input.diffRaw, input.workspaceRoot || '')
-        : null;
-      coverage = computeCoverageMetrics(mergedCov, diffAdded);
-      coverage.thresholds = {
-        total: minCoverageTotal,
-        diff: minCoverageDiff,
-      };
-
-      if (coverage.totalLinesFound === 0) {
-        systemErrors.push('Relatório de cobertura encontrado, mas com 0 linhas instrumentadas.');
-      } else if (minCoverageTotal !== null && coverage.totalPct < minCoverageTotal) {
-        gateViolations.push({
-          category: 'coverage-total',
-          blocking: enforcement !== 'report-only',
-          message: `Cobertura geral (${coverage.totalPct.toFixed(2)}%) abaixo do mínimo exigido (${minCoverageTotal}%).`,
-        });
-      }
-
-      if (scope === 'pr' && minCoverageDiff !== null) {
-        if (coverage.diffLinesFound > 0) {
-          if (coverage.diffPct < minCoverageDiff) {
-            gateViolations.push({
-              category: 'coverage-diff',
-              blocking: enforcement !== 'report-only',
-              message: `Cobertura de código novo (${coverage.diffPct.toFixed(2)}%) abaixo do mínimo exigido (${minCoverageDiff}%) em ${coverage.diffLinesFound} linha(s) executável(is) alterada(s).`,
-            });
-          }
-        } else if (diffFailOnEmpty) {
-          gateViolations.push({
-            category: 'coverage-diff',
-            blocking: enforcement !== 'report-only',
-            message: 'Nenhuma linha executável alterada no diff correspondeu ao relatório de cobertura (QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY=true).',
-          });
-        }
-      }
+      coverage = checkCoverage(input, metrics, limits, systemErrors, gateViolations);
     }
 
     if (minTests !== null) {
@@ -836,11 +881,11 @@ export function evaluateQualityGate(input) {
         testSuite.minTests = minTests;
         testSuite.allowSkippedTests = allowSkippedTests;
 
-        if (testSuite.total < minTests) {
+        if (testSuite.executed < minTests) {
           gateViolations.push({
             category: 'test-count',
             blocking: enforcement !== 'report-only',
-            message: `Quantidade de testes executados (${testSuite.total}) abaixo do mínimo exigido (QLTY_MIN_TESTS=${minTests}).`,
+            message: `Quantidade de testes executados (${testSuite.executed}) abaixo do mínimo exigido (QLTY_MIN_TESTS=${minTests}).`,
           });
         }
         if (testSuite.failures > 0 || testSuite.errors > 0) {
@@ -900,7 +945,7 @@ export function evaluateQualityGate(input) {
       configValidate: input.configValidateExit === 0 ? 'pass' : 'fail',
       check: [0, 1].includes(input.checkExit) ? 'ran' : 'error',
       smells: input.smellsEnabled ? ([0, 1].includes(input.smellsExit) ? 'ran' : 'error') : 'skipped',
-      metrics: input.metricsEnabled ? (input.metricsExit === 0 ? 'ran' : 'error') : 'skipped',
+      metrics: input.metricsEnabled ? (metrics ? 'ran' : 'error') : 'skipped',
       coverage: coverageMode === 'required' ? (coverage ? 'ran' : 'error') : 'skipped',
       tests: (coverageMode === 'required' && minTests !== null) ? (testSuite ? 'ran' : 'error') : 'skipped',
     },
@@ -967,7 +1012,7 @@ export function formatMarkdownSummary(report) {
     lines.push('|---|---:|---:|---|');
     if (report.coverage) {
       const totalVal = report.coverage.totalPct !== null
-        ? `${report.coverage.totalPct.toFixed(2)}% (${report.coverage.totalLinesHit}/${report.coverage.totalLinesFound})`
+        ? `${displayCoverage(report.coverage.totalPct, report.coverage.thresholds?.total)} (${report.coverage.totalLinesHit}/${report.coverage.totalLinesFound})`
         : 'N/A';
       const totalMin = report.coverage.thresholds?.total;
       const totalOk = totalMin === null || (report.coverage.totalPct !== null && report.coverage.totalPct >= totalMin);
@@ -975,20 +1020,19 @@ export function formatMarkdownSummary(report) {
 
       const diffMin = report.coverage.thresholds?.diff;
       const diffVal = report.coverage.diffLinesFound > 0
-        ? `${report.coverage.diffPct.toFixed(2)}% (${report.coverage.diffLinesHit}/${report.coverage.diffLinesFound})`
+        ? `${displayCoverage(report.coverage.diffPct, diffMin)} (${report.coverage.diffLinesHit}/${report.coverage.diffLinesFound})`
         : 'N/A (0 executable diff lines)';
-      const diffOk = diffMin === null
-        || report.coverage.diffLinesFound === 0
-        || (report.coverage.diffPct !== null && report.coverage.diffPct >= diffMin);
-      lines.push(`| New-code (diff) coverage | ${diffVal} | ${diffMin !== null ? `>= ${diffMin}%` : '-'} | ${diffOk ? 'PASS' : 'FAIL'} |`);
+      const diffFailed = report.coverage.diffUnavailable || report.gateViolations.some((item) => item.category === 'coverage-diff');
+      const diffStatus = diffFailed ? 'FAIL' : report.coverage.diffLinesFound ? 'PASS' : 'N/A';
+      lines.push(`| New-code (diff) coverage | ${diffVal} | ${diffMin !== null ? `>= ${diffMin}%` : '-'} | ${diffStatus} |`);
     }
     if (report.testSuite) {
-      const testOk = report.testSuite.total >= (report.testSuite.minTests ?? 0)
+      const testOk = report.testSuite.executed >= (report.testSuite.minTests ?? 0)
         && report.testSuite.failures === 0
         && report.testSuite.errors === 0
         && (report.testSuite.allowSkippedTests || report.testSuite.skipped === 0);
       lines.push(
-        `| Tests executed (JUnit) | ${report.testSuite.total} (${report.testSuite.passed} passed, ${report.testSuite.failures} failed, ${report.testSuite.errors} errors, ${report.testSuite.skipped} skipped) | >= ${report.testSuite.minTests ?? 0} | ${testOk ? 'PASS' : 'FAIL'} |`,
+        `| Tests executed (JUnit) | ${report.testSuite.executed} (${report.testSuite.passed} passed, ${report.testSuite.failures} failed, ${report.testSuite.errors} errors, ${report.testSuite.skipped} skipped) | >= ${report.testSuite.minTests ?? 0} | ${testOk ? 'PASS' : 'FAIL'} |`,
       );
     }
     lines.push('');
@@ -1109,6 +1153,24 @@ export const COVERAGE_REQUIRED_VARS = [
   { name: 'QLTY_MIN_TESTS', accepted: 'Inteiro `>= 1`', example: '1' },
 ];
 
+function validateCyclomatic(read, enableMetrics, problems) {
+  const maxCyclomaticRaw = read('QLTY_MAX_CYCLOMATIC');
+  let maxCyclomatic = null;
+  if (!maxCyclomaticRaw) {
+    problems.push('Variável obrigatória ausente: `QLTY_MAX_CYCLOMATIC` (esperado: inteiro `1..100` ou `off`).');
+  } else if (maxCyclomaticRaw !== 'off') {
+    if (!/^[0-9]+$/.test(maxCyclomaticRaw) || Number(maxCyclomaticRaw) < 1 || Number(maxCyclomaticRaw) > 100) {
+      problems.push(`Valor inválido em \`QLTY_MAX_CYCLOMATIC\`: \`${maxCyclomaticRaw}\` (esperado: inteiro \`1..100\` ou \`off\`).`);
+    } else {
+      maxCyclomatic = Number(maxCyclomaticRaw);
+      if (enableMetrics === 'false') {
+        problems.push('Configuração inconsistente: `QLTY_MAX_CYCLOMATIC` ativo exige `QLTY_ENABLE_METRICS=true`.');
+      }
+    }
+  }
+  return maxCyclomatic;
+}
+
 export function validateProjectVariables(varsMap = {}, overrides = {}) {
   const read = (key) => String(varsMap[key] ?? '').trim();
   const problems = [];
@@ -1157,20 +1219,7 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
     problems.push(`Valor inválido em \`QLTY_ENABLE_METRICS\`: \`${enableMetrics}\` (esperado: \`true\` ou \`false\`).`);
   }
 
-  const maxCyclomaticRaw = read('QLTY_MAX_CYCLOMATIC');
-  let maxCyclomatic = null;
-  if (!maxCyclomaticRaw) {
-    problems.push('Variável obrigatória ausente: `QLTY_MAX_CYCLOMATIC` (esperado: inteiro `1..100` ou `off`).');
-  } else if (maxCyclomaticRaw !== 'off') {
-    if (!/^[0-9]+$/.test(maxCyclomaticRaw) || Number(maxCyclomaticRaw) < 1 || Number(maxCyclomaticRaw) > 100) {
-      problems.push(`Valor inválido em \`QLTY_MAX_CYCLOMATIC\`: \`${maxCyclomaticRaw}\` (esperado: inteiro \`1..100\` ou \`off\`).`);
-    } else {
-      maxCyclomatic = Number(maxCyclomaticRaw);
-      if (enableMetrics === 'false') {
-        problems.push('Configuração inconsistente: `QLTY_MAX_CYCLOMATIC` ativo exige `QLTY_ENABLE_METRICS=true`.');
-      }
-    }
-  }
+  const maxCyclomatic = validateCyclomatic(read, enableMetrics, problems);
 
   const coverageMode = read('QLTY_COVERAGE_MODE');
   if (!coverageMode) {
@@ -1259,6 +1308,10 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
     );
   }
 
+  const effectiveEnforcement = enforcementOverride || enforcement;
+  if (effectiveEnforcement === 'strict' && coverageMode === 'required' && enableMetrics === 'false') {
+    problems.push('QLTY_ENABLE_METRICS=true é necessário em modo strict com cobertura obrigatória.');
+  }
   const valid = problems.length === 0;
   return {
     valid,
@@ -1269,7 +1322,7 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
     config: valid
       ? {
           scope: scopeOverride || scope,
-          enforcement: enforcementOverride || enforcement,
+          enforcement: effectiveEnforcement,
           qltyVersion,
           policyRef,
           enableSmells: enableSmells === 'true',

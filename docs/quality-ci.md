@@ -97,6 +97,16 @@ All reusable workflows read `${{ vars.QLTY_* }}` directly from the **caller repo
 - Secret findings are always redacted in Job Summaries, `gate-summary.json`, and uploaded SARIF artifacts.
 - Old immutable tags (`qlty-v0.1.0`, `qlty-v0.2.0`) remain untouched so existing callers never break unexpectedly when `qlty-v0.3.0` is released.
 
+### Strict mode for projects with required coverage
+
+With this evaluator, `strict` plus `QLTY_COVERAGE_MODE=required` raises the minimum to **90% total line coverage, 95% on executable PR lines, one executed test and no skipped tests**. The cyclomatic ceiling is **10** per measured function. Stricter project limits still apply. Enable metrics and compare the effective limits in the job summary before making a check mandatory. The control plane tests its own evaluator with a 90% line floor on Node 22.
+
+The PR check compares changed files against all files with functions reported by `qlty metrics --functions --exclude-tests`. A missing source in the coverage report fails the check. This detects omitted files within that set. It cannot identify uninstrumented statements inside a file, or files that both tools omit. A missing PR diff is an error. A valid diff with no executable coverage lines shows `N/A` unless `QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY=true`.
+
+All modes compare unrounded percentages and count executed JUnit cases once, excluding skips. An unreadable metrics table is a tool error. A successful function-free run can produce an empty file.
+
+The evaluator is selected by `QLTY_POLICY_REF`. Repositories pinned to `qlty-v0.3.0` keep their current behavior. Test a new immutable revision on one project and restore the previous pin to roll back.
+
 ## Upgrading & validating locally
 
 ```bash

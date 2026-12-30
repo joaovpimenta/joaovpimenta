@@ -480,7 +480,7 @@ end_of_record
     coverageMode: 'required',
     minCoverageTotal: 90,
     minCoverageDiff: 90,
-    minTests: 4,
+    minTests: 3, // Four reported, one skipped.
     allowSkippedTests: true,
     coverageReports: [cov],
     junitReports: [junit],
@@ -702,4 +702,213 @@ test('CLI fails closed with pipeline fix justification when required QUALITY_* e
   assert.match(res.stderr, /A esteira precisa ser corrigida/i);
   assert.match(res.stderr, /QUALITY_SCOPE/);
   assert.match(res.stderr, /QUALITY_COVERAGE_MODE/);
+});
+
+const metricHeader = 'function | fields | cyclo | cognitive | lines | loc';
+function withMetrics(raw, overrides = {}) {
+  return evaluateQualityGate({
+    scope: 'pr', enforcement: 'strict', configValidateExit: 0, checkExit: 0, checkSarifRaw: sarif(),
+    metricsEnabled: true, metricsExit: 0, metricsRaw: raw, maxCyclomatic: 10, ...overrides,
+  });
+}
+
+test('recognizes colored Qlty tables, enforces cyclomatic complexity, and accepts files without functions', () => {
+  const table = ['src/a.ts', '', metricHeader, '--------+--------+-------+-----------+-------+-----',
+    ' safe | 0 | 10 | 1 | 15 | 12 ', ' complex | 0 | 11 | 1 | 15 | 12 '];
+  const colored = table.map((line) => line.split('|').map((cell) => `\x1b[0m${cell}\x1b[0m`).join('|')).join('\n');
+  const report = withMetrics(colored);
+  assert.equal(report.metrics.totalFunctions, 2);
+  assert.deepEqual(report.metrics.cyclomaticViolations.map((entry) => entry.name), ['complex']);
+  assert.equal(report.outcome, 'FAIL');
+  assert.equal(withMetrics('').outcome, 'PASS');
+  assert.equal(withMetrics(table.slice(0, 5).join('\n')).outcome, 'PASS');
+});
+
+test('unreadable or truncated metrics cannot certify complexity even with exit 0', () => {
+  const header = `src/a.ts\n\n${metricHeader}\n`;
+  for (const raw of [undefined, 'unexpected output', header, header + 'safe | 0 | 1 | 1 | 1 | 1\nbad | 0 | 1x | 0 | 3 | 2']) {
+    const report = withMetrics(raw);
+    assert.equal(report.outcome, 'ERROR');
+    assert.match(report.systemErrors.join(' '), /metrics/i);
+  }
+});
+
+function measuredGate(overrides = {}) {
+  return withMetrics('', {
+    coverageMode: 'required', minTests: 1, minCoverageTotal: 90, minCoverageDiff: 95,
+    coverageReports: [parseLcov('SF:src/a.ts\nDA:1,1\nend_of_record\n')],
+    junitReports: [parseJunitXml('<testsuite tests="1"/>')],
+    diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1 @@\n+one\n',
+    ...overrides,
+  });
+}
+
+test('JUnit counts sibling suites and direct test cases once, not parent totals', () => {
+  const result = parseJunitXml(`<testsuites tests="5">
+    <testsuite tests="4" skipped="1">
+      <testcase name="x > y"/>
+      <testsuite tests="2" skipped="1"/>
+      <testsuite tests="1"><testcase><failure/></testcase></testsuite>
+    </testsuite>
+    <testsuite tests="1" errors="1"/>
+    <![CDATA[<testsuite tests="999"/>]]>
+  </testsuites>`);
+  assert.equal(result.total, 5);
+  assert.equal(result.failures, 1);
+  assert.equal(result.errors, 1);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.passed, 2);
+  assert.equal(parseJunitXml('<testsuites tests="3" />').total, 3);
+  assert.equal(parseJunitXml('<coverage/>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="2">'), null);
+});
+
+test('permitted skips are not executions and never satisfy the minimum', () => {
+  const opts = { junitReports: [parseJunitXml('<testsuite tests="1" skipped="1"/>')], allowSkippedTests: true };
+  const report = measuredGate({ ...opts, enforcement: 'standard' });
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.gateViolations.map((v) => v.category), ['test-count']);
+  assert.match(formatMarkdownSummary(report), /Tests executed \(JUnit\) \| 0 .*FAIL/);
+  const advisory = measuredGate({ ...opts, enforcement: 'report-only' });
+  assert.equal(advisory.passed, true);
+  assert.equal(advisory.gateViolations[0].blocking, false);
+});
+
+function coveredLines(hit, count) {
+  const lines = new Map();
+  for (let n = 1; n <= count; n++) lines.set(n, Number(n <= hit));
+  return [{ format: 'lcov', files: new Map([['src/a.ts', lines]]) }];
+}
+
+test('coverage is compared before rounding and the summary explains a blocked empty diff', () => {
+  const report = measuredGate({ coverageReports: coveredLines(18000, 20001) });
+  assert.equal(report.outcome, 'FAIL');
+  assert.match(formatMarkdownSummary(report), /Total line coverage .*FAIL/);
+  const close = measuredGate({
+    coverageReports: coveredLines(19000, 20001), diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1,20001 @@\n' + '+line\n'.repeat(20001),
+  });
+  assert.equal(close.outcome, 'FAIL');
+  assert.match(formatMarkdownSummary(close), /New-code .*FAIL/);
+  const docs = '+++ b/README.md\n@@ -0,0 +1 @@\n+Heading';
+  const empty = measuredGate({ diffRaw: docs, diffFailOnEmpty: true });
+  assert.equal(empty.outcome, 'FAIL');
+  assert.match(formatMarkdownSummary(empty), /New-code .*FAIL/);
+  assert.equal(measuredGate({ diffRaw: docs }).outcome, 'PASS');
+});
+
+test('strict rejects a partial diff report, preserving exclusions and the standard rollout', () => {
+  const extra = '+++ b/src/b.ts\n@@ -0,0 +1 @@\n+two\n';
+  const opts = {
+    metricsRaw: `src/b.ts\n\n${metricHeader}\nrun | 0 | 2 | 1 | 1 | 1\n`,
+    diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1 @@\n+one\n' + extra,
+  };
+  const report = measuredGate(opts);
+  assert.equal(report.outcome, 'FAIL');
+  assert.match(formatMarkdownSummary(report), /src\/b\.ts/);
+  assert.match(formatMarkdownSummary(report), /New-code .*FAIL/);
+  assert.equal(measuredGate({ ...opts, enforcement: 'standard' }).outcome, 'PASS');
+  assert.equal(measuredGate({ ...opts, diffRaw: opts.diffRaw.replace('src/b.ts', 'tests/b.test.ts') }).outcome, 'PASS');
+  assert.equal(measuredGate({ ...opts, coverageReports: [parseLcov(
+    'SF:src/a.ts\nDA:1,1\nend_of_record\nSF:src/b.ts\nDA:1,1\nend_of_record\n',
+  )] }).outcome, 'PASS');
+});
+
+test('strict floors are 90% total, 95% diff, cyclomatic 10 and zero skips, preserving stricter limits', () => {
+  const thresholds = {
+    minCoverageTotal: 70, minCoverageDiff: 90, maxCyclomatic: 15,
+    diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1,20 @@\n' + '+line\n'.repeat(20), coverageReports: coveredLines(19, 20),
+  };
+  const boundary = measuredGate(thresholds);
+  assert.equal(boundary.passed, true);
+  assert.deepEqual(boundary.coverage.thresholds, { total: 90, diff: 95 });
+  assert.equal(boundary.metrics.maxCyclomatic, 10);
+  assert.equal(measuredGate({ ...thresholds, minCoverageTotal: 98 }).outcome, 'FAIL');
+  assert.equal(measuredGate({ ...thresholds, minCoverageDiff: 96 }).outcome, 'FAIL');
+  const below = { ...thresholds, coverageReports: coveredLines(18, 20) };
+  assert.equal(measuredGate(below).outcome, 'FAIL');
+  assert.equal(measuredGate({ ...below, enforcement: 'standard' }).outcome, 'PASS');
+  const skipped = [parseJunitXml('<testsuite tests="2" skipped="1"/>')];
+  assert.equal(measuredGate({ junitReports: skipped }).outcome, 'FAIL');
+  assert.equal(measuredGate({ metricsEnabled: false, maxCyclomatic: null }).outcome, 'ERROR');
+  assert.equal(measuredGate({ diffRaw: undefined }).outcome, 'ERROR');
+});
+
+test('strict CLI reports a missing source and succeeds when both measured files are included', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlty-strict-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (name, text) => {
+    const filename = path.join(dir, name);
+    fs.writeFileSync(filename, text);
+    return filename;
+  };
+  const files = ['src/a.ts', 'src/b.ts'];
+  const env = {
+    PATH: process.env.PATH, NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE,
+    QUALITY_SCOPE: 'pr', QUALITY_ENFORCEMENT: 'strict', QUALITY_QLTY_VERSION: '0.672.0',
+    QUALITY_WORKSPACE_ROOT: dir, QUALITY_TEST_REPORTS_DIR: dir,
+    QUALITY_CHECK_EXIT: '0', QUALITY_CHECK_SARIF: write('check.sarif', sarif()),
+    QUALITY_SMELLS_ENABLED: 'true', QUALITY_SMELLS_EXIT: '0', QUALITY_SMELLS_SARIF: write('smells.sarif', sarif()),
+    QUALITY_METRICS_ENABLED: 'true', QUALITY_METRICS_EXIT: '0', QUALITY_MAX_CYCLOMATIC: '20',
+    QUALITY_METRICS_FILE: write('metrics.txt', files.map((f) => `${f}\n\n${metricHeader}\nrun | 0 | 3 | 1 | 2 | 2\n`).join('\n')),
+    QUALITY_COVERAGE_MODE: 'required', QUALITY_MIN_COVERAGE_TOTAL: '80', QUALITY_MIN_COVERAGE_DIFF: '80',
+    QUALITY_MIN_TESTS: '1', QUALITY_DIFF_FILE: write('pr.diff', files.map((f) => `+++ b/${f}\n@@ -0,0 +1 @@\n+x\n`).join('')),
+    QUALITY_REPORT_PATH: path.join(dir, 'gate.json'), QUALITY_SUMMARY_PATH: path.join(dir, 'summary.md'),
+    QUALITY_SANITIZED_CHECK_SARIF: path.join(dir, 'clean.sarif'), QUALITY_SANITIZED_SMELLS_SARIF: path.join(dir, 'clean-smells.sarif'),
+  };
+  const run = () => spawnSync(process.execPath, [fileURLToPath(new URL('./quality-gate.mjs', import.meta.url))], { env, encoding: 'utf8' });
+  write('tests.xml', '<testsuite tests="1" />');
+  const coverage = files.map((file) => `SF:${dir}/${file}\nDA:1,1\nend_of_record\n`);
+  write('lcov.info', coverage[0]);
+  assert.equal(run().status, 1);
+  assert.match(fs.readFileSync(env.QUALITY_SUMMARY_PATH, 'utf8'), /src\/b\.ts/);
+  write('lcov.info', coverage.join(''));
+  const ok = run();
+  assert.equal(ok.status, 0, ok.stderr);
+  const report = JSON.parse(fs.readFileSync(env.QUALITY_REPORT_PATH, 'utf8'));
+  assert.equal(report.outcome, 'PASS');
+  assert.equal(report.coverage.thresholds.diff, 95);
+  assert.equal(report.metrics.maxCyclomatic, 10);
+});
+
+test('zero instrumented lines is a tool error, and failures remain independent of the minimum', () => {
+  const report = measuredGate({
+    coverageReports: [{ format: 'lcov', files: new Map() }],
+    junitReports: [parseJunitXml('<testsuite tests="1" failures="1"/>')],
+  });
+  assert.equal(report.outcome, 'ERROR');
+  assert.match(report.systemErrors.join(' '), /0 linhas instrumentadas/);
+  assert.equal(report.testSuite.executed, 1);
+  assert.ok(report.gateViolations.some((v) => v.category === 'test-failures'));
+});
+
+test('strict preflight requires metrics when the coverage policy is active, including overrides', () => {
+  const config = { QLTY_SCOPE: 'pr', QLTY_ENFORCEMENT: 'standard', QLTY_VERSION: '0.672.0',
+    QLTY_POLICY_REF: 'qlty-v0.3.0', QLTY_ENABLE_SMELLS: 'true', QLTY_ENABLE_METRICS: 'false',
+    QLTY_MAX_CYCLOMATIC: 'off', QLTY_COVERAGE_MODE: 'required', QLTY_MIN_COVERAGE_TOTAL: '90',
+    QLTY_MIN_COVERAGE_DIFF: '90', QLTY_MIN_TESTS: '1' };
+  assert.equal(validateProjectVariables(config).valid, true);
+  assert.equal(validateProjectVariables({ ...config, QLTY_MAX_CYCLOMATIC: '101' }).valid, false);
+  const override = validateProjectVariables(config, { enforcementOverride: 'strict' });
+  assert.equal(override.valid, false);
+  assert.match(override.problems.join(' '), /QLTY_ENABLE_METRICS/);
+  assert.equal(validateProjectVariables({ ...config, QLTY_ENFORCEMENT: 'strict', QLTY_COVERAGE_MODE: 'none' }).valid, true);
+});
+
+test('counts only added lines in a contextual diff and refuses truncated evidence', () => {
+  const diffRaw = '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n first\n-old\n+new\n+++ counter\n last';
+  const changed = parseUnifiedDiffAddedLines(diffRaw);
+  assert.deepEqual([...changed.get('src/a.ts')], [2, 3]);
+  for (const broken of ['error generating diff', '+++ b/src/a.ts\n@@ -0,0 +1,2 @@\n+first\n', '+++ b/a\n@@ invalid']) {
+    assert.equal(measuredGate({ diffRaw: broken }).outcome, 'ERROR');
+  }
+  const rename = 'diff --git a/a.md b/b.md\nsimilarity index 100%\nrename from a.md\nrename to b.md';
+  assert.equal(measuredGate({ diffRaw: rename }).outcome, 'PASS');
+  assert.equal(measuredGate({ diffRaw: '--- a/src/a.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n' }).outcome, 'PASS');
+});
+
+test('rejects truncated JUnit cases and inconsistent totals without excluding aggregate-only reports', () => {
+  assert.equal(parseJunitXml('<testsuite tests="1"><testcase></testsuite>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="100"><testcase/></testsuite>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="2" skipped="3"/>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="2"><testcase/><testcase/></testsuite>').passed, 2);
 });

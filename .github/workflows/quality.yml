@@ -234,6 +234,11 @@ jobs:
             problems+=("Valor inválido em \`enforcement_override\`: \`$enforcement_override\` (esperado: \`report-only\`, \`standard\` ou \`strict\`).")
           fi
 
+          effective_enforcement="${enforcement_override:-$enforcement}"
+          if [[ "$effective_enforcement" == "strict" && "$coverage_mode" == "required" && "$enable_metrics" == "false" ]]; then
+            problems+=("QLTY_ENABLE_METRICS=true é necessário em modo strict com cobertura obrigatória.")
+          fi
+
           if [ "${#problems[@]}" -gt 0 ]; then
             justification="A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas neste repositório."
             echo "::error title=Esteira precisa ser corrigida::$justification"
@@ -279,7 +284,6 @@ jobs:
           fi
 
           effective_scope="${scope_override:-$scope}"
-          effective_enforcement="${enforcement_override:-$enforcement}"
 
           {
             echo "scope=$effective_scope"
