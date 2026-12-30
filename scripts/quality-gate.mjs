@@ -1171,26 +1171,17 @@ function validateCyclomatic(read, enableMetrics, problems) {
   return maxCyclomatic;
 }
 
-export function validateProjectVariables(varsMap = {}, overrides = {}) {
-  const read = (key) => String(varsMap[key] ?? '').trim();
-  const problems = [];
-
-  const scope = read('QLTY_SCOPE');
-  if (!scope) {
-    problems.push('Variável obrigatória ausente: `QLTY_SCOPE` (esperado: `pr` ou `full`).');
-  } else if (!VALID_SCOPES.has(scope)) {
-    problems.push(`Valor inválido em \`QLTY_SCOPE\`: \`${scope}\` (esperado: \`pr\` ou \`full\`).`);
+function readChoice(read, problems, name, choices, expected, fallback) {
+  const value = read(name);
+  if (!value && fallback === undefined) {
+    problems.push(`Variável obrigatória ausente: \`${name}\` (esperado: ${expected}).`);
+  } else if (value && !choices.has(value)) {
+    problems.push(`Valor inválido em \`${name}\`: \`${value}\` (esperado: ${expected}).`);
   }
+  return value || fallback;
+}
 
-  const enforcement = read('QLTY_ENFORCEMENT');
-  if (!enforcement) {
-    problems.push('Variável obrigatória ausente: `QLTY_ENFORCEMENT` (esperado: `report-only`, `standard` ou `strict`).');
-  } else if (!VALID_ENFORCEMENTS.has(enforcement)) {
-    problems.push(
-      `Valor inválido em \`QLTY_ENFORCEMENT\`: \`${enforcement}\` (esperado: \`report-only\`, \`standard\` ou \`strict\`).`,
-    );
-  }
-
+function validateToolchain(read, problems) {
   const qltyVersion = read('QLTY_VERSION');
   if (!qltyVersion) {
     problems.push('Variável obrigatória ausente: `QLTY_VERSION` (esperado: versão SemVer sem `v`, ex.: `0.672.0`).');
@@ -1204,141 +1195,110 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
   } else if (!POLICY_REF_RE.test(policyRef)) {
     problems.push(`Valor inválido em \`QLTY_POLICY_REF\`: \`${policyRef}\`.`);
   }
+  return { qltyVersion, policyRef };
+}
 
-  const enableSmells = read('QLTY_ENABLE_SMELLS');
-  if (!enableSmells) {
-    problems.push('Variável obrigatória ausente: `QLTY_ENABLE_SMELLS` (esperado: `true` ou `false`).');
-  } else if (!VALID_BOOLEANS.has(enableSmells)) {
-    problems.push(`Valor inválido em \`QLTY_ENABLE_SMELLS\`: \`${enableSmells}\` (esperado: \`true\` ou \`false\`).`);
+function readPercent(read, problems, name) {
+  const value = read(name);
+  if (!value) {
+    problems.push(`Variável obrigatória ausente (com \`QLTY_COVERAGE_MODE=required\`): \`${name}\` (esperado: \`0..100\`, ex.: \`90\`).`);
+  } else if (!PERCENT_RE.test(value)) {
+    problems.push(`Valor inválido em \`${name}\`: \`${value}\` (esperado: número \`0..100\`).`);
   }
+  return Number(value);
+}
 
-  const enableMetrics = read('QLTY_ENABLE_METRICS');
-  if (!enableMetrics) {
-    problems.push('Variável obrigatória ausente: `QLTY_ENABLE_METRICS` (esperado: `true` ou `false`).');
-  } else if (!VALID_BOOLEANS.has(enableMetrics)) {
-    problems.push(`Valor inválido em \`QLTY_ENABLE_METRICS\`: \`${enableMetrics}\` (esperado: \`true\` ou \`false\`).`);
+function coverageSettings(read, problems, coverageMode) {
+  if (coverageMode !== 'required') return { minCoverageTotal: null, minCoverageDiff: null, minTests: null };
+  const minCoverageTotal = readPercent(read, problems, 'QLTY_MIN_COVERAGE_TOTAL');
+  const minCoverageDiff = readPercent(read, problems, 'QLTY_MIN_COVERAGE_DIFF');
+  const rawMinTests = read('QLTY_MIN_TESTS');
+  if (!rawMinTests) {
+    problems.push('Variável obrigatória ausente (com `QLTY_COVERAGE_MODE=required`): `QLTY_MIN_TESTS` (esperado: inteiro `>= 1`, ex.: `1`).');
+  } else if (!/^[0-9]+$/.test(rawMinTests) || Number(rawMinTests) < 1) {
+    problems.push(`Valor inválido em \`QLTY_MIN_TESTS\`: \`${rawMinTests}\` (esperado: inteiro \`>= 1\`).`);
   }
+  return { minCoverageTotal, minCoverageDiff, minTests: Number(rawMinTests) };
+}
 
+function retentionDays(read, problems) {
+  const value = read('QLTY_ARTIFACT_RETENTION_DAYS');
+  if (!value) return 7;
+  if (!/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > 90) {
+    problems.push(`Valor inválido em \`QLTY_ARTIFACT_RETENTION_DAYS\`: \`${value}\` (esperado: inteiro entre \`1\` e \`90\`).`);
+  }
+  return Number(value);
+}
+
+function validateOverrides(overrides, problems) {
+  const scopeOverride = String(overrides.scopeOverride ?? '').trim();
+  if (scopeOverride && !VALID_SCOPES.has(scopeOverride)) {
+    problems.push(`Valor inválido em \`scope_override\`: \`${scopeOverride}\` (esperado: \`pr\` ou \`full\`).`);
+  }
+  const enforcementOverride = String(overrides.enforcementOverride ?? '').trim();
+  if (enforcementOverride && !VALID_ENFORCEMENTS.has(enforcementOverride)) {
+    problems.push(`Valor inválido em \`enforcement_override\`: \`${enforcementOverride}\` (esperado: \`report-only\`, \`standard\` ou \`strict\`).`);
+  }
+  return { scopeOverride, enforcementOverride };
+}
+
+export function validateProjectVariables(varsMap = {}, overrides = {}) {
+  const read = (key) => String(varsMap[key] ?? '').trim();
+  const problems = [];
+  const flag = (name, fallback) => readChoice(read, problems, name, VALID_BOOLEANS, '`true` ou `false`', fallback);
+  const scope = readChoice(read, problems, 'QLTY_SCOPE', VALID_SCOPES, '`pr` ou `full`');
+  const enforcement = readChoice(read, problems, 'QLTY_ENFORCEMENT', VALID_ENFORCEMENTS, '`report-only`, `standard` ou `strict`');
+  const { qltyVersion, policyRef } = validateToolchain(read, problems);
+  const enableSmells = flag('QLTY_ENABLE_SMELLS');
+  const enableMetrics = flag('QLTY_ENABLE_METRICS');
   const maxCyclomatic = validateCyclomatic(read, enableMetrics, problems);
-
-  const coverageMode = read('QLTY_COVERAGE_MODE');
-  if (!coverageMode) {
-    problems.push('Variável obrigatória ausente: `QLTY_COVERAGE_MODE` (esperado: `required` ou `none`).');
-  } else if (!VALID_COVERAGE_MODES.has(coverageMode)) {
-    problems.push(`Valor inválido em \`QLTY_COVERAGE_MODE\`: \`${coverageMode}\` (esperado: \`required\` ou \`none\`).`);
-  }
-
-  let minCoverageTotal = null;
-  let minCoverageDiff = null;
-  let minTests = null;
-
-  if (coverageMode === 'required') {
-    const rawTotal = read('QLTY_MIN_COVERAGE_TOTAL');
-    if (!rawTotal) {
-      problems.push('Variável obrigatória ausente (com `QLTY_COVERAGE_MODE=required`): `QLTY_MIN_COVERAGE_TOTAL` (esperado: `0..100`, ex.: `90`).');
-    } else if (!PERCENT_RE.test(rawTotal)) {
-      problems.push(`Valor inválido em \`QLTY_MIN_COVERAGE_TOTAL\`: \`${rawTotal}\` (esperado: número \`0..100\`).`);
-    } else {
-      minCoverageTotal = Number(rawTotal);
-    }
-
-    const rawDiff = read('QLTY_MIN_COVERAGE_DIFF');
-    if (!rawDiff) {
-      problems.push('Variável obrigatória ausente (com `QLTY_COVERAGE_MODE=required`): `QLTY_MIN_COVERAGE_DIFF` (esperado: `0..100`, ex.: `90`).');
-    } else if (!PERCENT_RE.test(rawDiff)) {
-      problems.push(`Valor inválido em \`QLTY_MIN_COVERAGE_DIFF\`: \`${rawDiff}\` (esperado: número \`0..100\`).`);
-    } else {
-      minCoverageDiff = Number(rawDiff);
-    }
-
-    const rawMinTests = read('QLTY_MIN_TESTS');
-    if (!rawMinTests) {
-      problems.push('Variável obrigatória ausente (com `QLTY_COVERAGE_MODE=required`): `QLTY_MIN_TESTS` (esperado: inteiro `>= 1`, ex.: `1`).');
-    } else if (!/^[0-9]+$/.test(rawMinTests) || Number(rawMinTests) < 1) {
-      problems.push(`Valor inválido em \`QLTY_MIN_TESTS\`: \`${rawMinTests}\` (esperado: inteiro \`>= 1\`).`);
-    } else {
-      minTests = Number(rawMinTests);
-    }
-  }
-
-  const rawBlockSmells = read('QLTY_BLOCK_SMELLS');
-  const blockSmells = rawBlockSmells || 'false';
-  if (rawBlockSmells && !VALID_BOOLEANS.has(rawBlockSmells)) {
-    problems.push(`Valor inválido em \`QLTY_BLOCK_SMELLS\`: \`${rawBlockSmells}\` (esperado: \`true\` ou \`false\`).`);
-  }
-
-  const rawAllowSkipped = read('QLTY_ALLOW_SKIPPED_TESTS');
-  const allowSkippedTests = rawAllowSkipped || 'true';
-  if (rawAllowSkipped && !VALID_BOOLEANS.has(rawAllowSkipped)) {
-    problems.push(`Valor inválido em \`QLTY_ALLOW_SKIPPED_TESTS\`: \`${rawAllowSkipped}\` (esperado: \`true\` ou \`false\`).`);
-  }
-
-  const rawDiffFailOnEmpty = read('QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY');
-  const diffFailOnEmpty = rawDiffFailOnEmpty || 'false';
-  if (rawDiffFailOnEmpty && !VALID_BOOLEANS.has(rawDiffFailOnEmpty)) {
-    problems.push(`Valor inválido em \`QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY\`: \`${rawDiffFailOnEmpty}\` (esperado: \`true\` ou \`false\`).`);
-  }
-
-  const rawRetention = read('QLTY_ARTIFACT_RETENTION_DAYS');
-  let artifactRetentionDays = 7;
-  if (rawRetention) {
-    if (!/^[0-9]+$/.test(rawRetention) || Number(rawRetention) < 1 || Number(rawRetention) > 90) {
-      problems.push(
-        `Valor inválido em \`QLTY_ARTIFACT_RETENTION_DAYS\`: \`${rawRetention}\` (esperado: inteiro entre \`1\` e \`90\`).`,
-      );
-    } else {
-      artifactRetentionDays = Number(rawRetention);
-    }
-  }
-
+  const coverageMode = readChoice(read, problems, 'QLTY_COVERAGE_MODE', VALID_COVERAGE_MODES, '`required` ou `none`');
+  const { minCoverageTotal, minCoverageDiff, minTests } = coverageSettings(read, problems, coverageMode);
+  const blockSmells = flag('QLTY_BLOCK_SMELLS', 'false');
+  const allowSkippedTests = flag('QLTY_ALLOW_SKIPPED_TESTS', 'true');
+  const diffFailOnEmpty = flag('QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY', 'false');
+  const artifactRetentionDays = retentionDays(read, problems);
   const advisoryPlugins = read('QLTY_ADVISORY_PLUGINS').replace(/\s+/g, '');
   if (advisoryPlugins && !ADVISORY_PLUGINS_RE.test(advisoryPlugins)) {
     problems.push(`Valor inválido em \`QLTY_ADVISORY_PLUGINS\`: \`${advisoryPlugins}\` (esperado: lista CSV de plugins).`);
   }
 
-  const scopeOverride = String(overrides.scopeOverride ?? '').trim();
-  if (scopeOverride && !VALID_SCOPES.has(scopeOverride)) {
-    problems.push(`Valor inválido em \`scope_override\`: \`${scopeOverride}\` (esperado: \`pr\` ou \`full\`).`);
-  }
-
-  const enforcementOverride = String(overrides.enforcementOverride ?? '').trim();
-  if (enforcementOverride && !VALID_ENFORCEMENTS.has(enforcementOverride)) {
-    problems.push(
-      `Valor inválido em \`enforcement_override\`: \`${enforcementOverride}\` (esperado: \`report-only\`, \`standard\` ou \`strict\`).`,
-    );
-  }
-
+  // Validate the repository values before applying workflow overrides.
+  const { scopeOverride, enforcementOverride } = validateOverrides(overrides, problems);
   const effectiveEnforcement = enforcementOverride || enforcement;
   if (effectiveEnforcement === 'strict' && coverageMode === 'required' && enableMetrics === 'false') {
     problems.push('QLTY_ENABLE_METRICS=true é necessário em modo strict com cobertura obrigatória.');
   }
-  const valid = problems.length === 0;
+  if (problems.length) {
+    return {
+      valid: false,
+      justification: 'A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas neste repositório.',
+      problems,
+      config: null,
+    };
+  }
   return {
-    valid,
-    justification: valid
-      ? null
-      : 'A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas neste repositório.',
+    valid: true,
+    justification: null,
     problems,
-    config: valid
-      ? {
-          scope: scopeOverride || scope,
-          enforcement: effectiveEnforcement,
-          qltyVersion,
-          policyRef,
-          enableSmells: enableSmells === 'true',
-          enableMetrics: enableMetrics === 'true',
-          maxCyclomatic,
-          coverageMode,
-          minCoverageTotal,
-          minCoverageDiff,
-          minTests,
-          blockSmells: blockSmells === 'true',
-          allowSkippedTests: allowSkippedTests === 'true',
-          diffFailOnEmpty: diffFailOnEmpty === 'true',
-          advisoryPlugins,
-          artifactRetentionDays,
-        }
-      : null,
+    config: {
+      scope: scopeOverride || scope,
+      enforcement: effectiveEnforcement,
+      qltyVersion,
+      policyRef,
+      enableSmells: enableSmells === 'true',
+      enableMetrics: enableMetrics === 'true',
+      maxCyclomatic,
+      coverageMode,
+      minCoverageTotal,
+      minCoverageDiff,
+      minTests,
+      blockSmells: blockSmells === 'true',
+      allowSkippedTests: allowSkippedTests === 'true',
+      diffFailOnEmpty: diffFailOnEmpty === 'true',
+      advisoryPlugins,
+      artifactRetentionDays,
+    },
   };
 }
 

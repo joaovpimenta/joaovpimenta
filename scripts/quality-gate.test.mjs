@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  COVERAGE_REQUIRED_VARS,
+  REQUIRED_PROJECT_VARS,
   computeCoverageMetrics,
   detectAndParseCoverage,
   discoverTestReports,
@@ -670,6 +672,47 @@ test('validateProjectVariables resolves valid project variables and applies opti
     advisoryPlugins: 'osv-scanner,zizmor',
     artifactRetentionDays: 7,
   });
+});
+
+const exampleVariables = Object.fromEntries(
+  [...REQUIRED_PROJECT_VARS, ...COVERAGE_REQUIRED_VARS].map(({ name, example }) => [name, example]),
+);
+
+test('all invalid project settings are reported together, without returning partial limits', () => {
+  const keys = [
+    ...Object.keys(exampleVariables), 'QLTY_BLOCK_SMELLS', 'QLTY_ALLOW_SKIPPED_TESTS',
+    'QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY', 'QLTY_ARTIFACT_RETENTION_DAYS', 'QLTY_ADVISORY_PLUGINS',
+  ].filter(name => name !== 'QLTY_COVERAGE_MODE');
+  const invalid = Object.fromEntries(keys.map(name => [name, '??']));
+  const report = validateProjectVariables(
+    { ...exampleVariables, ...invalid },
+    { scopeOverride: 'unknown', enforcementOverride: 'unknown' },
+  );
+  assert.equal(report.valid, false);
+  assert.equal(report.config, null);
+  assert.deepEqual(report.problems.map(problem => problem.split('`')[1]),
+    [...keys, 'scope_override', 'enforcement_override']);
+  assert.equal(validateProjectVariables({ QLTY_COVERAGE_MODE: 'required' }).problems.length, 10);
+  assert.equal(validateProjectVariables({ ...exampleVariables, QLTY_COVERAGE_MODE: '?' }).valid, false);
+});
+
+test('optional settings accept boundary values while an invalid mandatory value still rejects an override', () => {
+  const vars = {
+    ...exampleVariables, QLTY_MIN_COVERAGE_TOTAL: '0.00', QLTY_MIN_COVERAGE_DIFF: '100.00',
+    QLTY_BLOCK_SMELLS: ' true ', QLTY_ALLOW_SKIPPED_TESTS: 'false', QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY: 'true',
+    QLTY_ARTIFACT_RETENTION_DAYS: '90', QLTY_MAX_CYCLOMATIC: '1',
+  };
+  const { config } = validateProjectVariables(vars);
+  assert.equal(config.artifactRetentionDays, 90);
+  assert.equal(config.minCoverageTotal, 0);
+  assert.equal(config.minCoverageDiff, 100);
+  assert.equal(config.blockSmells, true);
+  assert.equal(config.allowSkippedTests, false);
+  assert.equal(config.diffFailOnEmpty, true);
+  assert.equal(config.maxCyclomatic, 1);
+  assert.equal(validateProjectVariables({ ...vars, QLTY_SCOPE: '' }, { scopeOverride: 'pr' }).valid, false);
+  assert.equal(validateProjectVariables({ ...vars, QLTY_ARTIFACT_RETENTION_DAYS: '91' }).valid, false);
+  assert.equal(validateProjectVariables({ ...vars, QLTY_MIN_TESTS: '0' }).valid, false);
 });
 
 test('discoverTestReports auto-detects mixed LCOV, JaCoCo, and JUnit files in a directory', () => {
