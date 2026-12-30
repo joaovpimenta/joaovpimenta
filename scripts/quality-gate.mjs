@@ -969,7 +969,18 @@ export function formatMarkdownSummary(report) {
     `- **Findings:** ${report.counts.total} static (${report.counts.blocking} total blocking, ${report.counts.advisory} advisory, ${report.counts.secrets} secret)`,
   );
   lines.push('');
+  appendWarnings(lines, report);
+  appendTestResults(lines, report);
+  appendPluginCounts(lines, report);
+  appendFindings(lines, report.blockingFindings, 'Blocking Findings', 25,
+    n => `Showing first 25 of ${n} blocking findings. Inspect the uploaded SARIF artifact for the complete list.`);
+  appendFindings(lines, report.advisoryFindings, 'Advisory Findings (Top 15)', 15,
+    n => `Showing first 15 of ${n} advisory findings.`);
+  appendComplexity(lines, report.metrics);
+  return lines.join('\n');
+}
 
+function appendWarnings(lines, report) {
   if (report.systemErrors.length > 0) {
     lines.push('### System / Tool Errors (Fail-Closed)');
     lines.push('');
@@ -989,52 +1000,56 @@ export function formatMarkdownSummary(report) {
     }
     lines.push('');
   }
+}
 
-  if (report.coverage || report.testSuite) {
-    lines.push('### Coverage & Test Suite');
+function totalCoverageRow(coverage) {
+  const min = coverage.thresholds?.total;
+  const value = coverage.totalPct !== null
+    ? `${displayCoverage(coverage.totalPct, min)} (${coverage.totalLinesHit}/${coverage.totalLinesFound})`
+    : 'N/A';
+  const ok = min === null || (coverage.totalPct !== null && coverage.totalPct >= min);
+  return `| Total line coverage | ${value} | ${min !== null ? `>= ${min}%` : '-'} | ${ok ? 'PASS' : 'FAIL'} |`;
+}
+
+function diffCoverageRow(coverage, violations) {
+  const min = coverage.thresholds?.diff;
+  const value = coverage.diffLinesFound > 0
+    ? `${displayCoverage(coverage.diffPct, min)} (${coverage.diffLinesHit}/${coverage.diffLinesFound})`
+    : 'N/A (0 executable diff lines)';
+  const failed = coverage.diffUnavailable || violations.some((item) => item.category === 'coverage-diff');
+  const status = failed ? 'FAIL' : coverage.diffLinesFound ? 'PASS' : 'N/A';
+  return `| New-code (diff) coverage | ${value} | ${min !== null ? `>= ${min}%` : '-'} | ${status} |`;
+}
+
+function testSuiteRow(suite) {
+  const min = suite.minTests ?? 0;
+  const ok = suite.executed >= min && suite.failures === 0 && suite.errors === 0
+    && (suite.allowSkippedTests || suite.skipped === 0);
+  const counts = `${suite.passed} passed, ${suite.failures} failed, ${suite.errors} errors, ${suite.skipped} skipped`;
+  return `| Tests executed (JUnit) | ${suite.executed} (${counts}) | >= ${min} | ${ok ? 'PASS' : 'FAIL'} |`;
+}
+
+function appendTestResults(lines, { coverage, gateViolations, testSuite }) {
+  if (!coverage && !testSuite) return;
+  lines.push('### Coverage & Test Suite', '', '| Metric | Value | Threshold | Status |', '|---|---:|---:|---|');
+  if (coverage) lines.push(totalCoverageRow(coverage), diffCoverageRow(coverage, gateViolations));
+  if (testSuite) lines.push(testSuiteRow(testSuite));
+  lines.push('');
+  const uncovered = coverage?.uncoveredDiffLines;
+  if (uncovered?.length > 0) {
+    lines.push('#### Uncovered New / Modified Lines (Top 25)');
     lines.push('');
-    lines.push('| Metric | Value | Threshold | Status |');
-    lines.push('|---|---:|---:|---|');
-    if (report.coverage) {
-      const totalVal = report.coverage.totalPct !== null
-        ? `${displayCoverage(report.coverage.totalPct, report.coverage.thresholds?.total)} (${report.coverage.totalLinesHit}/${report.coverage.totalLinesFound})`
-        : 'N/A';
-      const totalMin = report.coverage.thresholds?.total;
-      const totalOk = totalMin === null || (report.coverage.totalPct !== null && report.coverage.totalPct >= totalMin);
-      lines.push(`| Total line coverage | ${totalVal} | ${totalMin !== null ? `>= ${totalMin}%` : '-'} | ${totalOk ? 'PASS' : 'FAIL'} |`);
-
-      const diffMin = report.coverage.thresholds?.diff;
-      const diffVal = report.coverage.diffLinesFound > 0
-        ? `${displayCoverage(report.coverage.diffPct, diffMin)} (${report.coverage.diffLinesHit}/${report.coverage.diffLinesFound})`
-        : 'N/A (0 executable diff lines)';
-      const diffFailed = report.coverage.diffUnavailable || report.gateViolations.some((item) => item.category === 'coverage-diff');
-      const diffStatus = diffFailed ? 'FAIL' : report.coverage.diffLinesFound ? 'PASS' : 'N/A';
-      lines.push(`| New-code (diff) coverage | ${diffVal} | ${diffMin !== null ? `>= ${diffMin}%` : '-'} | ${diffStatus} |`);
+    for (const item of uncovered.slice(0, 25)) {
+      lines.push(`- \`${escapeMd(item.file)}:${item.line}\``);
     }
-    if (report.testSuite) {
-      const testOk = report.testSuite.executed >= (report.testSuite.minTests ?? 0)
-        && report.testSuite.failures === 0
-        && report.testSuite.errors === 0
-        && (report.testSuite.allowSkippedTests || report.testSuite.skipped === 0);
-      lines.push(
-        `| Tests executed (JUnit) | ${report.testSuite.executed} (${report.testSuite.passed} passed, ${report.testSuite.failures} failed, ${report.testSuite.errors} errors, ${report.testSuite.skipped} skipped) | >= ${report.testSuite.minTests ?? 0} | ${testOk ? 'PASS' : 'FAIL'} |`,
-      );
+    if (uncovered.length > 25) {
+      lines.push(`- _...and ${uncovered.length - 25} more uncovered diff lines._`);
     }
     lines.push('');
-
-    if (report.coverage?.uncoveredDiffLines?.length > 0) {
-      lines.push('#### Uncovered New / Modified Lines (Top 25)');
-      lines.push('');
-      for (const item of report.coverage.uncoveredDiffLines.slice(0, 25)) {
-        lines.push(`- \`${escapeMd(item.file)}:${item.line}\``);
-      }
-      if (report.coverage.uncoveredDiffLines.length > 25) {
-        lines.push(`- _...and ${report.coverage.uncoveredDiffLines.length - 25} more uncovered diff lines._`);
-      }
-      lines.push('');
-    }
   }
+}
 
+function appendPluginCounts(lines, report) {
   const pluginEntries = Object.entries(report.counts.byPlugin).sort((a, b) => b[1].total - a[1].total);
   if (pluginEntries.length > 0) {
     lines.push('### Findings by Analyzer');
@@ -1046,66 +1061,43 @@ export function formatMarkdownSummary(report) {
     }
     lines.push('');
   }
+}
 
-  if (report.blockingFindings.length > 0) {
-    lines.push('### Blocking Findings');
+function appendFindings(lines, findings, title, limit, more) {
+  if (!findings.length) return;
+  lines.push(`### ${title}`, '', '| Location | Rule | Level | Message |', '|---|---|---|---|');
+  for (const item of findings.slice(0, limit)) {
+    const loc = item.file ? `${item.file}${item.line ? `:${item.line}` : ''}` : '-';
+    lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
+  }
+  if (findings.length > limit) lines.push('', `_${more(findings.length)}_`);
+  lines.push('');
+}
+
+function appendComplexityRows(lines, functions) {
+  lines.push('| File | Function | Cyclomatic | Cognitive | LOC |', '|---|---|---:|---:|---:|');
+  for (const fn of functions) {
+    lines.push(`| \`${escapeMd(fn.file)}\` | \`${escapeMd(fn.name)}\` | ${fn.cyclo} | ${fn.cognitive} | ${fn.loc} |`);
+  }
+  lines.push('');
+}
+
+function appendComplexity(lines, metrics) {
+  if (metrics?.cyclomaticViolations?.length > 0) {
+    lines.push(`### Cyclomatic Complexity Violations (> ${metrics.maxCyclomatic})`);
     lines.push('');
-    lines.push('| Location | Rule | Level | Message |');
-    lines.push('|---|---|---|---|');
-    for (const item of report.blockingFindings.slice(0, 25)) {
-      const loc = item.file ? `${item.file}${item.line ? `:${item.line}` : ''}` : '-';
-      lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
-    }
-    if (report.blockingFindings.length > 25) {
-      lines.push('');
-      lines.push(`_Showing first 25 of ${report.blockingFindings.length} blocking findings. Inspect the uploaded SARIF artifact for the complete list._`);
-    }
-    lines.push('');
+    appendComplexityRows(lines, metrics.cyclomaticViolations.slice(0, 20));
   }
 
-  if (report.advisoryFindings.length > 0) {
-    lines.push('### Advisory Findings (Top 15)');
-    lines.push('');
-    lines.push('| Location | Rule | Level | Message |');
-    lines.push('|---|---|---|---|');
-    for (const item of report.advisoryFindings.slice(0, 15)) {
-      const loc = item.file ? `${item.file}${item.line ? `:${item.line}` : ''}` : '-';
-      lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
-    }
-    if (report.advisoryFindings.length > 15) {
-      lines.push('');
-      lines.push(`_Showing first 15 of ${report.advisoryFindings.length} advisory findings._`);
-    }
-    lines.push('');
-  }
-
-  if (report.metrics?.cyclomaticViolations?.length > 0) {
-    lines.push(`### Cyclomatic Complexity Violations (> ${report.metrics.maxCyclomatic})`);
-    lines.push('');
-    lines.push('| File | Function | Cyclomatic | Cognitive | LOC |');
-    lines.push('|---|---|---:|---:|---:|');
-    for (const fn of report.metrics.cyclomaticViolations.slice(0, 20)) {
-      lines.push(`| \`${escapeMd(fn.file)}\` | \`${escapeMd(fn.name)}\` | ${fn.cyclo} | ${fn.cognitive} | ${fn.loc} |`);
-    }
-    lines.push('');
-  }
-
-  if (report.metrics && report.metrics.topHotspots.length > 0) {
+  if (metrics && metrics.topHotspots.length > 0) {
     lines.push('### Complexity Hotspots');
     lines.push('');
     lines.push(
-      `Analyzed **${report.metrics.totalFunctions}** functions — **${report.metrics.overCyclo10}** with cyclomatic > 10, **${report.metrics.overCognitive15}** with cognitive > 15.`,
+      `Analyzed **${metrics.totalFunctions}** functions — **${metrics.overCyclo10}** with cyclomatic > 10, **${metrics.overCognitive15}** with cognitive > 15.`,
     );
     lines.push('');
-    lines.push('| File | Function | Cyclomatic | Cognitive | LOC |');
-    lines.push('|---|---|---:|---:|---:|');
-    for (const fn of report.metrics.topHotspots) {
-      lines.push(`| \`${escapeMd(fn.file)}\` | \`${escapeMd(fn.name)}\` | ${fn.cyclo} | ${fn.cognitive} | ${fn.loc} |`);
-    }
-    lines.push('');
+    appendComplexityRows(lines, metrics.topHotspots);
   }
-
-  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
