@@ -107,6 +107,12 @@ All modes compare unrounded percentages and count executed JUnit cases once, exc
 
 The evaluator is selected by `QLTY_POLICY_REF`. Repositories pinned to `qlty-v0.3.0` keep their current behavior. Test a new immutable revision on one project and restore the previous pin to roll back.
 
+### Checks on the controller itself
+
+The `validate-control-plane` job runs the evaluator, governance and self-check tests. It requires at least one executed test and zero failed or skipped tests. It checks line coverage separately for `scripts/quality-gate.mjs` and `scripts/quality-self-check.mjs`. Each file needs 90% total and 95% on added lines when present. Missing instrumentation on an added line is an error. Pushes and manual dispatches check total coverage per file and the test results. Only pull requests have a delta against a base commit.
+
+The PR job also measures both files with the pinned Qlty CLI. New functions must stay at or below cyclomatic complexity 10. For existing functions above 10 in the evaluator, the same function name may retain or lower its previous value. Once a function drops to 10, the next PR must keep it within the limit. The job reports how many functions remain above 10. This compatibility rule is local to the controller's self-check. It does not change the strict threshold for callers.
+
 ## Upgrading & validating locally
 
 ```bash
