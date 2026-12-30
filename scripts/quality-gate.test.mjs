@@ -955,3 +955,38 @@ test('rejects truncated JUnit cases and inconsistent totals without excluding ag
   assert.equal(parseJunitXml('<testsuite tests="2" skipped="3"/>'), null);
   assert.equal(parseJunitXml('<testsuite tests="2"><testcase/><testcase/></testsuite>').passed, 2);
 });
+
+test('preserves every failing tool and all independent limits in one report', () => {
+  const report = measuredGate({
+    checkExit: 2, checkSarifRaw: undefined, smellsEnabled: true, smellsExit: 2, smellsSarifRaw: 'malformed',
+    metricsRaw: ['src/a.ts', metricHeader, 'run | 0 | 11 | 1 | 1 | 1'].join('\n'),
+    coverageReports: [parseLcov('SF:src/a.ts\nDA:1,0\nend_of_record\n')],
+    junitReports: [parseJunitXml('<testsuite tests="2" failures="1" skipped="1"/>')],
+    minTests: 2,
+  });
+  assert.equal(report.outcome, 'ERROR');
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.checks, {
+    configValidate: 'pass', check: 'error', smells: 'error', metrics: 'ran', coverage: 'ran', tests: 'ran',
+  });
+  assert.equal(report.systemErrors.length, 4);
+  assert.deepEqual(report.gateViolations.map(({ category }) => category), [
+    'cyclomatic', 'coverage-total', 'coverage-diff', 'test-count', 'test-failures', 'test-skipped',
+  ]);
+  assert.equal(report.counts.blockingGateViolations, 6);
+});
+
+test('missing metrics, coverage and JUnit reports surface separately from disabled checks', () => {
+  const invalid = measuredGate({ metricsExit: undefined, coverageReports: [], junitReports: [] });
+  assert.equal(invalid.systemErrors.length, 3);
+  assert.equal(invalid.checks.metrics, 'error');
+  assert.equal(invalid.checks.coverage, 'error');
+  assert.equal(invalid.checks.tests, 'error');
+  const inactive = measuredGate({
+    enforcement: 'standard', coverageMode: 'none', metricsEnabled: false, maxCyclomatic: null,
+  });
+  assert.equal(inactive.outcome, 'PASS');
+  assert.equal(inactive.checks.metrics, 'skipped');
+  assert.equal(inactive.checks.coverage, 'skipped');
+  assert.equal(inactive.checks.tests, 'skipped');
+});

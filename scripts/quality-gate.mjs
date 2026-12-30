@@ -784,188 +784,174 @@ function diffCoverageFailure(result, diff, failOnEmpty) {
   return `Cobertura de código novo (${displayCoverage(result.diffPct, diff)}) abaixo do mínimo exigido (${diff}%) em ${result.diffLinesFound} linha(s) executável(is) alterada(s).`;
 }
 
-export function evaluateQualityGate(input) {
-  const scope = input.scope || 'pr';
-  const enforcement = input.enforcement || 'standard';
-  const advisoryPlugins = new Set(
-    (input.advisoryPlugins || []).map((item) => String(item).trim().toLowerCase()).filter(Boolean),
-  );
-  const blockSmells = Boolean(input.blockSmells);
-  const coverageMode = input.coverageMode || 'none';
-  const limits = effectiveLimits(input);
-  const { maxCyclomatic, minTests, allowSkippedTests } = limits;
+const analysisCompleted = (exit) => [0, 1].includes(exit);
 
-  const systemErrors = [];
-  const gateViolations = [];
+function readFindings(command, exit, report, errors) {
+  if (!analysisCompleted(exit)) {
+    errors.push(`qlty ${command} failed to complete cleanly (exit code ${exit ?? 'missing'}).`);
+  }
+  if (report === undefined) {
+    errors.push(`qlty ${command} SARIF report was not provided.`);
+    return [];
+  }
+  try {
+    return parseSarif(report, `qlty ${command} SARIF`);
+  } catch (error) {
+    errors.push(error.message);
+    return [];
+  }
+}
 
+function collectFindings(input, errors) {
   if (input.configValidateExit !== undefined && input.configValidateExit !== 0) {
-    systemErrors.push(`qlty config validate failed with exit code ${input.configValidateExit}.`);
+    errors.push(`qlty config validate failed with exit code ${input.configValidateExit}.`);
   }
-
-  if (input.checkExit === undefined || ![0, 1].includes(input.checkExit)) {
-    systemErrors.push(`qlty check failed to complete cleanly (exit code ${input.checkExit ?? 'missing'}).`);
-  }
-
-  let checkFindings = [];
-  if (input.checkSarifRaw !== undefined) {
-    try {
-      checkFindings = parseSarif(input.checkSarifRaw, 'qlty check SARIF');
-    } catch (error) {
-      systemErrors.push(error.message);
-    }
-  } else {
-    systemErrors.push('qlty check SARIF report was not provided.');
-  }
-
-  let smellFindings = [];
+  const findings = readFindings('check', input.checkExit, input.checkSarifRaw, errors);
   if (input.smellsEnabled) {
-    if (input.smellsExit === undefined || ![0, 1].includes(input.smellsExit)) {
-      systemErrors.push(`qlty smells failed to complete cleanly (exit code ${input.smellsExit ?? 'missing'}).`);
-    }
-    if (input.smellsSarifRaw !== undefined) {
-      try {
-        smellFindings = parseSarif(input.smellsSarifRaw, 'qlty smells SARIF');
-      } catch (error) {
-        systemErrors.push(error.message);
-      }
-    } else {
-      systemErrors.push('qlty smells SARIF report was not provided.');
-    }
+    return findings.concat(readFindings('smells', input.smellsExit, input.smellsSarifRaw, errors));
   }
+  return findings;
+}
 
-  let metrics = null;
-  if (input.metricsEnabled) {
-    if (input.metricsExit !== 0) {
-      systemErrors.push(`qlty metrics failed with exit code ${input.metricsExit ?? 'missing'}.`);
-    } else {
-      try {
-        metrics = parseMetricsOutput(input.metricsRaw, 10, maxCyclomatic);
-      } catch (error) {
-        systemErrors.push(error.message);
-      }
-      if (metrics?.cyclomaticViolations.length > 0) {
-        const blocking = enforcement !== 'report-only';
-        gateViolations.push({
-          category: 'cyclomatic',
-          blocking,
-          message: `${metrics.cyclomaticViolations.length} function(s) exceed QLTY_MAX_CYCLOMATIC=${maxCyclomatic} (worst: ${metrics.cyclomaticViolations[0].name} cyclo=${metrics.cyclomaticViolations[0].cyclo}).`,
-        });
-      }
-    }
-  } else if (maxCyclomatic !== null) {
-    systemErrors.push('QLTY_MAX_CYCLOMATIC is set, but QLTY_ENABLE_METRICS is false.');
+function checkComplexity(input, maxCyclomatic, errors, violations) {
+  if (!input.metricsEnabled) {
+    if (maxCyclomatic !== null) errors.push('QLTY_MAX_CYCLOMATIC is set, but QLTY_ENABLE_METRICS is false.');
+    return null;
   }
+  if (input.metricsExit !== 0) {
+    errors.push(`qlty metrics failed with exit code ${input.metricsExit ?? 'missing'}.`);
+    return null;
+  }
+  let metrics;
+  try {
+    metrics = parseMetricsOutput(input.metricsRaw, 10, maxCyclomatic);
+  } catch (error) {
+    errors.push(error.message);
+    return null;
+  }
+  const worst = metrics.cyclomaticViolations[0];
+  if (worst) {
+    violations.push({
+      category: 'cyclomatic',
+      blocking: input.enforcement !== 'report-only',
+      message: `${metrics.cyclomaticViolations.length} function(s) exceed QLTY_MAX_CYCLOMATIC=${maxCyclomatic} (worst: ${worst.name} cyclo=${worst.cyclo}).`,
+    });
+  }
+  return metrics;
+}
 
-  // Coverage & test suite evaluation
+function checkTestSuite(input, limits, errors, violations) {
+  const { minTests, allowSkippedTests } = limits;
+  if (minTests === null) return null;
+  if (!input.junitReports?.length) {
+    errors.push('A esteira precisa ser corrigida: QLTY_MIN_TESTS está ativo, mas nenhum relatório JUnit XML foi encontrado.');
+    return null;
+  }
+  const suite = mergeJunitReports(input.junitReports);
+  const blocking = input.enforcement !== 'report-only';
+  if (suite.executed < minTests) {
+    violations.push({
+      category: 'test-count', blocking,
+      message: `Quantidade de testes executados (${suite.executed}) abaixo do mínimo exigido (QLTY_MIN_TESTS=${minTests}).`,
+    });
+  }
+  if (suite.failures > 0 || suite.errors > 0) {
+    violations.push({
+      category: 'test-failures', blocking,
+      message: `Relatório JUnit contém ${suite.failures} falha(s) e ${suite.errors} erro(s).`,
+    });
+  }
+  if (!allowSkippedTests && suite.skipped > 0) {
+    violations.push({
+      category: 'test-skipped', blocking,
+      message: `Relatório JUnit contém ${suite.skipped} teste(s) ignorado(s) (QLTY_ALLOW_SKIPPED_TESTS=false).`,
+    });
+  }
+  return { ...suite, minTests, allowSkippedTests };
+}
+
+function checkReports(input, limits, errors, violations) {
+  const metrics = checkComplexity(input, limits.maxCyclomatic, errors, violations);
+  if (input.coverageMode !== 'required') return { metrics, coverage: null, testSuite: null };
+
   let coverage = null;
-  let testSuite = null;
-  if (coverageMode === 'required') {
-    const coverageReports = input.coverageReports || [];
-    const junitReports = input.junitReports || [];
-
-    if (coverageReports.length === 0) {
-      systemErrors.push(
-        'A esteira precisa ser corrigida: QLTY_COVERAGE_MODE=required, mas nenhum relatório de cobertura (LCOV, JaCoCo XML ou Cobertura XML) foi encontrado.',
-      );
-    } else {
-      coverage = checkCoverage(input, metrics, limits, systemErrors, gateViolations);
-    }
-
-    if (minTests !== null) {
-      if (junitReports.length === 0) {
-        systemErrors.push(
-          'A esteira precisa ser corrigida: QLTY_MIN_TESTS está ativo, mas nenhum relatório JUnit XML foi encontrado.',
-        );
-      } else {
-        testSuite = mergeJunitReports(junitReports);
-        testSuite.minTests = minTests;
-        testSuite.allowSkippedTests = allowSkippedTests;
-
-        if (testSuite.executed < minTests) {
-          gateViolations.push({
-            category: 'test-count',
-            blocking: enforcement !== 'report-only',
-            message: `Quantidade de testes executados (${testSuite.executed}) abaixo do mínimo exigido (QLTY_MIN_TESTS=${minTests}).`,
-          });
-        }
-        if (testSuite.failures > 0 || testSuite.errors > 0) {
-          gateViolations.push({
-            category: 'test-failures',
-            blocking: enforcement !== 'report-only',
-            message: `Relatório JUnit contém ${testSuite.failures} falha(s) e ${testSuite.errors} erro(s).`,
-          });
-        }
-        if (!allowSkippedTests && testSuite.skipped > 0) {
-          gateViolations.push({
-            category: 'test-skipped',
-            blocking: enforcement !== 'report-only',
-            message: `Relatório JUnit contém ${testSuite.skipped} teste(s) ignorado(s) (QLTY_ALLOW_SKIPPED_TESTS=false).`,
-          });
-        }
-      }
-    }
+  if (!input.coverageReports?.length) {
+    errors.push('A esteira precisa ser corrigida: QLTY_COVERAGE_MODE=required, mas nenhum relatório de cobertura (LCOV, JaCoCo XML ou Cobertura XML) foi encontrado.');
+  } else {
+    coverage = checkCoverage(input, metrics, limits, errors, violations);
   }
+  const testSuite = checkTestSuite(input, limits, errors, violations);
+  return { metrics, coverage, testSuite };
+}
 
-  const allFindings = [...checkFindings, ...smellFindings].map((finding) => ({
-    ...finding,
-    gate: classifyFinding(finding, { enforcement, advisoryPlugins, blockSmells }),
-  }));
+function checkStatuses(input, limits, reports) {
+  const status = (enabled, ran) => enabled ? (ran ? 'ran' : 'error') : 'skipped';
+  const required = input.coverageMode === 'required';
+  return {
+    configValidate: input.configValidateExit === 0 ? 'pass' : 'fail',
+    check: status(true, analysisCompleted(input.checkExit)),
+    smells: status(input.smellsEnabled, analysisCompleted(input.smellsExit)),
+    metrics: status(input.metricsEnabled, reports.metrics),
+    coverage: status(required, reports.coverage),
+    tests: status(required && limits.minTests !== null, reports.testSuite),
+  };
+}
 
-  const blockingFindings = allFindings.filter((item) => item.gate.blocking);
-  const advisoryFindings = allFindings.filter((item) => !item.gate.blocking);
-  const blockingGateViolations = gateViolations.filter((item) => item.blocking);
-
+function summarizeFindings(findings, gateViolations, options) {
+  const blockingFindings = [];
+  const advisoryFindings = [];
   const byPlugin = {};
   const byLevel = { error: 0, warning: 0, note: 0 };
-  for (const item of allFindings) {
-    byPlugin[item.plugin] = byPlugin[item.plugin] || { total: 0, blocking: 0, advisory: 0 };
-    byPlugin[item.plugin].total++;
-    if (item.gate.blocking) byPlugin[item.plugin].blocking++;
-    else byPlugin[item.plugin].advisory++;
+  for (const item of findings) {
+    const gate = classifyFinding(item, options);
+    const group = gate.blocking ? blockingFindings : advisoryFindings;
+    group.push({ ...item, gate });
+    const bucket = byPlugin[item.plugin] ??= { total: 0, blocking: 0, advisory: 0 };
+    bucket.total++;
+    bucket[gate.blocking ? 'blocking' : 'advisory']++;
     byLevel[item.level] = (byLevel[item.level] || 0) + 1;
   }
+  const blockingGateViolations = gateViolations.filter((item) => item.blocking).length;
+  const counts = {
+    total: findings.length,
+    blocking: blockingFindings.length + blockingGateViolations,
+    blockingFindings: blockingFindings.length,
+    blockingGateViolations,
+    advisory: advisoryFindings.length,
+    secrets: findings.filter((item) => item.isSecret).length,
+    byLevel,
+    byPlugin,
+  };
+  return { counts, blockingFindings, advisoryFindings };
+}
 
-  const passed = systemErrors.length === 0
-    && blockingFindings.length === 0
-    && blockingGateViolations.length === 0;
-  const outcome = systemErrors.length > 0
-    ? 'ERROR'
-    : (blockingFindings.length > 0 || blockingGateViolations.length > 0)
-      ? 'FAIL'
-      : 'PASS';
-
+export function evaluateQualityGate(input) {
+  const limits = effectiveLimits(input);
+  const systemErrors = [];
+  const gateViolations = [];
+  const findings = collectFindings(input, systemErrors);
+  const reports = checkReports(input, limits, systemErrors, gateViolations);
+  const enforcement = input.enforcement || 'standard';
+  const summary = summarizeFindings(findings, gateViolations, {
+    enforcement,
+    advisoryPlugins: new Set((input.advisoryPlugins || []).map((item) => String(item).trim().toLowerCase()).filter(Boolean)),
+    blockSmells: Boolean(input.blockSmells),
+  });
+  const outcome = systemErrors.length ? 'ERROR' : summary.counts.blocking ? 'FAIL' : 'PASS';
   return {
-    passed,
+    passed: outcome === 'PASS',
     outcome,
-    scope,
+    scope: input.scope || 'pr',
     enforcement,
     qltyVersion: input.qltyVersion || 'unknown',
     baseRef: input.baseRef || null,
-    checks: {
-      configValidate: input.configValidateExit === 0 ? 'pass' : 'fail',
-      check: [0, 1].includes(input.checkExit) ? 'ran' : 'error',
-      smells: input.smellsEnabled ? ([0, 1].includes(input.smellsExit) ? 'ran' : 'error') : 'skipped',
-      metrics: input.metricsEnabled ? (metrics ? 'ran' : 'error') : 'skipped',
-      coverage: coverageMode === 'required' ? (coverage ? 'ran' : 'error') : 'skipped',
-      tests: (coverageMode === 'required' && minTests !== null) ? (testSuite ? 'ran' : 'error') : 'skipped',
-    },
-    counts: {
-      total: allFindings.length,
-      blocking: blockingFindings.length + blockingGateViolations.length,
-      blockingFindings: blockingFindings.length,
-      blockingGateViolations: blockingGateViolations.length,
-      advisory: advisoryFindings.length,
-      secrets: allFindings.filter((item) => item.isSecret).length,
-      byLevel,
-      byPlugin,
-    },
+    checks: checkStatuses(input, limits, reports),
+    counts: summary.counts,
     systemErrors,
     gateViolations,
-    blockingFindings,
-    advisoryFindings,
-    metrics,
-    coverage,
-    testSuite,
+    blockingFindings: summary.blockingFindings,
+    advisoryFindings: summary.advisoryFindings,
+    ...reports,
   };
 }
 
