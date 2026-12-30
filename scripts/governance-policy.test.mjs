@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import {
   AGENTS_END_MARKER,
   AGENTS_START_MARKER,
+  TOPIC_NO_RULESET,
+  normalizeTopics,
   buildDependabotConfig,
   buildMainBranchRulesetPayload,
   computeQualityVariablePlan,
@@ -17,6 +19,16 @@ import {
 
 const qualityDefaults = JSON.parse(fs.readFileSync('governance/quality-defaults.json', 'utf8'));
 const agentsTemplate = fs.readFileSync('governance/defaults/AGENTS.md', 'utf8');
+
+test('the ruleset topic in the guide matches the opt-out used by reconciliation', () => {
+  const guide = fs.readFileSync('docs/governance.md', 'utf8');
+  const rulesetTopics = guide.split('\n')
+    .filter((line) => line.startsWith('| `') && /\bruleset\b/i.test(line))
+    .map((line) => line.split('`')[1]);
+  assert.deepEqual(rulesetTopics, [TOPIC_NO_RULESET]);
+  assert.equal(normalizeTopics({ topics: rulesetTopics }).has(TOPIC_NO_RULESET), true);
+  assert.equal(normalizeTopics({}).has(TOPIC_NO_RULESET), false);
+});
 
 test('shouldGovernRepo ignores forks by default unless opted in via topic, and respects governance-ignore', () => {
   const baseRepo = {
