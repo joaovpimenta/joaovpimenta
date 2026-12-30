@@ -117,7 +117,7 @@ Topic controls (zero manual repo registry needed):
 | `governance-ignore` | Opts the repository out of all governance writes. |
 | `governance-managed` | Explicitly opts a forked repository into governance. |
 | `qlty-enabled` | Opts a repository into Actions variable provisioning from `governance/quality-defaults.json` (also activated automatically when `.qlty/qlty.toml` exists). |
-| `governance-ruleset-ignore` | Skips managed main-branch ruleset reconciliation on that repository. |
+| `governance-no-ruleset` | Skips managed main-branch ruleset reconciliation on that repository. |
 
 ## Atomic PR sync & restricted Auto-Merge
 

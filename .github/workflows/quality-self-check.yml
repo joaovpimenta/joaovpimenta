@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
     paths:
+      - 'docs/governance.md'
       - 'source.toml'
       - 'scripts/*.mjs'
       - '.github/workflows/*.yml'
       - 'governance/**'
   pull_request:
     paths:
+      - 'docs/governance.md'
       - 'source.toml'
       - 'scripts/*.mjs'
       - '.github/workflows/*.yml'
