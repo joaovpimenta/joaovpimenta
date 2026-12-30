@@ -94,7 +94,7 @@ export function normalizeRepoPath(filePath, workspaceRoot = '') {
   return normalized.replace(/^\/+/, '');
 }
 
-export function parseSarif(rawContent, label = 'SARIF') {
+function readSarif(rawContent, label) {
   const text = stripBomAndDecode(rawContent).trim();
   if (!text) {
     throw new Error(`${label} report is empty.`);
@@ -109,80 +109,61 @@ export function parseSarif(rawContent, label = 'SARIF') {
     throw new Error(`${label} report is missing a valid "runs" array.`);
   }
 
-  const findings = [];
-  for (const run of parsed.runs) {
-    const driverName = String(run?.tool?.driver?.name || 'unknown').toLowerCase();
-    for (const result of run?.results || []) {
-      const ruleId = String(result?.ruleId || 'unknown');
-      const [prefix] = ruleId.includes(':') ? ruleId.split(':', 2) : [driverName];
-      const plugin = prefix.toLowerCase();
-      const level = normalizeLevel(result?.level);
-      const categories = (result?.taxa || [])
-        .map((taxon) => String(taxon?.id || '').toLowerCase())
-        .filter(Boolean);
-      const location = result?.locations?.[0]?.physicalLocation;
-      const file = String(location?.artifactLocation?.uri || '');
-      const line = Number.isInteger(location?.region?.startLine) ? location.region.startLine : null;
-      const isSecret = isSecretFinding(plugin, ruleId, categories);
-      const rawMessage = String(result?.message?.text || '');
-      const message = isSecret
-        ? '[REDACTED secret finding — inspect locally; raw secret value suppressed]'
-        : redactText(rawMessage).replace(/\s+/g, ' ').trim();
+  return parsed;
+}
 
-      findings.push({
-        plugin,
-        ruleId,
-        level,
-        categories,
-        file,
-        line,
-        message,
-        isSecret,
-      });
+const secretMessage = '[REDACTED secret finding — inspect locally; raw secret value suppressed]';
+
+function sarifRule(result, driverName) {
+  const ruleId = String(result?.ruleId || 'unknown');
+  const prefix = ruleId.includes(':') ? ruleId.split(':', 1)[0] : driverName;
+  const plugin = prefix.toLowerCase();
+  const categories = (result?.taxa || [])
+    .map((taxon) => String(taxon?.id || '').toLowerCase())
+    .filter(Boolean);
+  return { plugin, ruleId, categories, isSecret: isSecretFinding(plugin, ruleId, categories) };
+}
+
+function* sarifResults(parsed) {
+  for (const run of parsed.runs) {
+    const driverName = String(run?.tool?.driver?.name || 'unknown');
+    for (const result of run?.results || []) {
+      yield { result, rule: sarifRule(result, driverName) };
     }
   }
+}
 
+export function parseSarif(rawContent, label = 'SARIF') {
+  const findings = [];
+  for (const { result, rule } of sarifResults(readSarif(rawContent, label))) {
+    const { plugin, ruleId, categories, isSecret } = rule;
+    const level = normalizeLevel(result?.level);
+    const location = result?.locations?.[0]?.physicalLocation;
+    const file = String(location?.artifactLocation?.uri || '');
+    const line = Number.isInteger(location?.region?.startLine) ? location.region.startLine : null;
+    const message = isSecret ? secretMessage : redactText(String(result?.message?.text || '')).replace(/\s+/g, ' ').trim();
+    findings.push({ plugin, ruleId, level, categories, file, line, message, isSecret });
+  }
   return findings;
 }
 
 export function sanitizeSarif(rawContent) {
-  const text = stripBomAndDecode(rawContent).trim();
-  if (!text) return null;
   let parsed;
   try {
-    parsed = JSON.parse(text);
+    parsed = readSarif(rawContent, 'SARIF');
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.runs)) return null;
 
-  for (const run of parsed.runs) {
-    const driverName = String(run?.tool?.driver?.name || 'unknown').toLowerCase();
-    for (const result of run?.results || []) {
-      const ruleId = String(result?.ruleId || 'unknown');
-      const [prefix] = ruleId.includes(':') ? ruleId.split(':', 2) : [driverName];
-      const plugin = prefix.toLowerCase();
-      const categories = (result?.taxa || [])
-        .map((taxon) => String(taxon?.id || '').toLowerCase())
-        .filter(Boolean);
-      const isSecret = isSecretFinding(plugin, ruleId, categories);
-
-      if (result.message && typeof result.message.text === 'string') {
-        result.message.text = isSecret
-          ? '[REDACTED secret finding — inspect locally; raw secret value suppressed]'
-          : redactText(result.message.text);
-      }
-
-      for (const loc of result.locations || []) {
-        const region = loc?.physicalLocation?.region;
-        if (region && region.snippet) {
-          delete region.snippet;
-        }
-      }
-      if (result.partialFingerprints && isSecret) {
-        delete result.partialFingerprints;
-      }
+  for (const { result, rule } of sarifResults(parsed)) {
+    if (typeof result.message?.text === 'string') {
+      result.message.text = rule.isSecret ? secretMessage : redactText(result.message.text);
     }
+    for (const loc of result.locations || []) {
+      const region = loc?.physicalLocation?.region;
+      if (region?.snippet) delete region.snippet;
+    }
+    if (result.partialFingerprints && rule.isSecret) delete result.partialFingerprints;
   }
   return `${JSON.stringify(parsed, null, 2)}\n`;
 }
@@ -279,6 +260,13 @@ function parseXmlAttrs(attrString) {
   return attrs;
 }
 
+function readLcovLine(files, file, record) {
+  const [number, count] = record.slice(3).split(',');
+  const line = Number.parseInt(number, 10);
+  const hits = Number.parseInt(count, 10);
+  if (Number.isFinite(hits)) mergeLineHit(files, file, line, Math.max(0, hits));
+}
+
 export function parseLcov(rawContent, workspaceRoot = '') {
   const text = stripBomAndDecode(rawContent || '');
   const files = new Map();
@@ -298,53 +286,36 @@ export function parseLcov(rawContent, workspaceRoot = '') {
       currentFile = null;
       continue;
     }
-    if (currentFile && line.startsWith('DA:')) {
-      const parts = line.slice(3).split(',');
-      const lineNumber = Number.parseInt(parts[0], 10);
-      const hits = Number.parseInt(parts[1], 10);
-      if (Number.isInteger(lineNumber) && Number.isFinite(hits)) {
-        mergeLineHit(files, currentFile, lineNumber, Math.max(0, hits));
-      }
-    }
+    if (currentFile && line.startsWith('DA:')) readLcovLine(files, currentFile, line);
   }
 
   return { format: 'lcov', files };
 }
 
+function readJacocoSource(files, key, body) {
+  if (!files.has(key)) files.set(key, new Map());
+  for (const [, attrs] of body.matchAll(/<line\b([^>]*)\/?>/gi)) {
+    const { nr, ci, mi } = parseXmlAttrs(attrs);
+    const covered = Number.parseInt(ci, 10);
+    const missed = Number.parseInt(mi, 10);
+    if (covered > 0 || missed > 0) {
+      mergeLineHit(files, key, Number.parseInt(nr, 10), covered > 0 ? covered : 0);
+    }
+  }
+}
+
 export function parseJacocoXml(rawContent, workspaceRoot = '') {
   const text = stripBomAndDecode(rawContent || '');
   const files = new Map();
-
-  const packageRe = /<package\b([^>]*)>([\s\S]*?)<\/package>/gi;
-  let pkgMatch;
-  while ((pkgMatch = packageRe.exec(text)) !== null) {
-    const pkgAttrs = parseXmlAttrs(pkgMatch[1]);
-    const pkgName = String(pkgAttrs.name || '').replace(/^\/+|\/+$/g, '');
-    const pkgBody = pkgMatch[2];
-
-    const sourceFileRe = /<sourcefile\b([^>]*)>([\s\S]*?)<\/sourcefile>/gi;
-    let sfMatch;
-    while ((sfMatch = sourceFileRe.exec(pkgBody)) !== null) {
-      const sfAttrs = parseXmlAttrs(sfMatch[1]);
-      const sfName = String(sfAttrs.name || '').trim();
-      if (!sfName) continue;
-      const key = normalizeRepoPath(pkgName ? `${pkgName}/${sfName}` : sfName, workspaceRoot);
-      if (!files.has(key)) files.set(key, new Map());
-
-      const lineRe = /<line\b([^>]*)\/?>/gi;
-      let lineMatch;
-      while ((lineMatch = lineRe.exec(sfMatch[2])) !== null) {
-        const lineAttrs = parseXmlAttrs(lineMatch[1]);
-        const nr = Number.parseInt(lineAttrs.nr, 10);
-        const ci = Number.parseInt(lineAttrs.ci ?? '0', 10);
-        const mi = Number.parseInt(lineAttrs.mi ?? '0', 10);
-        if (Number.isInteger(nr) && (ci > 0 || mi > 0)) {
-          mergeLineHit(files, key, nr, ci > 0 ? ci : 0);
-        }
-      }
+  for (const [, attrs, body] of text.matchAll(/<package\b([^>]*)>([\s\S]*?)<\/package>/gi)) {
+    const pkg = String(parseXmlAttrs(attrs).name || '').replace(/^\/+|\/+$/g, '');
+    for (const [, source, content] of body.matchAll(/<sourcefile\b([^>]*)>([\s\S]*?)<\/sourcefile>/gi)) {
+      const name = String(parseXmlAttrs(source).name || '').trim();
+      if (!name) continue;
+      const file = normalizeRepoPath(pkg ? `${pkg}/${name}` : name, workspaceRoot);
+      readJacocoSource(files, file, content);
     }
   }
-
   return { format: 'jacoco', files };
 }
 
@@ -375,26 +346,19 @@ export function parseCoberturaXml(rawContent, workspaceRoot = '') {
   return { format: 'cobertura', files };
 }
 
+function* coverageParsers(text, fileName) {
+  if (fileName.endsWith('.info') || /^TN:|^SF:/m.test(text)) yield parseLcov;
+  if (/<report\b/i.test(text) && /<sourcefile\b/i.test(text)) yield parseJacocoXml;
+  if (/<coverage\b/i.test(text) && /<class\b/i.test(text)) yield parseCoberturaXml;
+}
+
 export function detectAndParseCoverage(rawContent, fileName = '', workspaceRoot = '') {
   const text = stripBomAndDecode(rawContent || '').trim();
   if (!text) return null;
-
-  const lower = String(fileName || '').toLowerCase();
-  if (lower.endsWith('.info') || /^TN:|^SF:/m.test(text)) {
-    const parsed = parseLcov(text, workspaceRoot);
+  for (const parse of coverageParsers(text, String(fileName || '').toLowerCase())) {
+    const parsed = parse(text, workspaceRoot);
     if (parsed.files.size > 0) return parsed;
   }
-
-  if (/<report\b/i.test(text) && /<sourcefile\b/i.test(text)) {
-    const parsed = parseJacocoXml(text, workspaceRoot);
-    if (parsed.files.size > 0) return parsed;
-  }
-
-  if (/<coverage\b/i.test(text) && /<class\b/i.test(text)) {
-    const parsed = parseCoberturaXml(text, workspaceRoot);
-    if (parsed.files.size > 0) return parsed;
-  }
-
   return null;
 }
 
@@ -494,25 +458,25 @@ function findCoverageForDiffFile(diffFile, coverageFilesMap) {
   return bestMatch;
 }
 
-export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
+function totalCoverage(files) {
   let totalLinesFound = 0;
   let totalLinesHit = 0;
-  const filesMap = mergedCoverage?.files || new Map();
-
-  for (const lineMap of filesMap.values()) {
-    for (const hits of lineMap.values()) {
+  for (const lines of files.values()) {
+    for (const hits of lines.values()) {
       totalLinesFound++;
       if (hits > 0) totalLinesHit++;
     }
   }
-
   const totalPct = totalLinesFound > 0 ? (100 * totalLinesHit) / totalLinesFound : null;
+  return { totalLinesFound, totalLinesHit, totalPct };
+}
 
+function diffCoverage(filesMap, diffAddedByFile) {
   let diffLinesFound = 0;
   let diffLinesHit = 0;
   const uncoveredDiffLines = [];
 
-  if (diffAddedByFile instanceof Map && diffAddedByFile.size > 0) {
+  if (diffAddedByFile instanceof Map) {
     for (const [diffFile, lineSet] of diffAddedByFile.entries()) {
       const covLines = findCoverageForDiffFile(diffFile, filesMap);
       if (!covLines) continue;
@@ -530,16 +494,16 @@ export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
 
   const diffPct = diffLinesFound > 0 ? (100 * diffLinesHit) / diffLinesFound : null;
 
+  return { diffLinesFound, diffLinesHit, diffPct, uncoveredDiffLines };
+}
+
+export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
+  const files = mergedCoverage?.files || new Map();
   return {
     formats: mergedCoverage?.formats || [],
-    filesTracked: filesMap.size,
-    totalLinesFound,
-    totalLinesHit,
-    totalPct,
-    diffLinesFound,
-    diffLinesHit,
-    diffPct,
-    uncoveredDiffLines,
+    filesTracked: files.size,
+    ...totalCoverage(files),
+    ...diffCoverage(files, diffAddedByFile),
   };
 }
 
@@ -695,14 +659,10 @@ export function discoverTestReports(rootDir, workspaceRoot = '') {
 export function mergeJunitReports(reports) {
   if (!reports || reports.length === 0) return null;
   const agg = { suites: 0, total: 0, passed: 0, failures: 0, errors: 0, skipped: 0 };
-  for (const r of reports) {
-    if (!r) continue;
-    agg.suites += r.suites || 0;
-    agg.total += r.total || 0;
-    agg.passed += r.passed || 0;
-    agg.failures += r.failures || 0;
-    agg.errors += r.errors || 0;
-    agg.skipped += r.skipped || 0;
+  const counts = Object.keys(agg);
+  for (const report of reports) {
+    if (!report) continue;
+    for (const count of counts) agg[count] += report[count] || 0;
   }
   return { ...agg, executed: Math.max(0, agg.total - agg.skipped) };
 }
@@ -711,10 +671,14 @@ export function mergeJunitReports(reports) {
 // Gate classification & evaluation
 // ---------------------------------------------------------------------------
 
+function classifySmell(finding, blockSmells, enforcement) {
+  const blocking = (blockSmells || enforcement === 'strict') && DEFAULT_SMELL_BLOCK_RULES.has(finding.ruleId);
+  return { blocking, reason: blocking ? 'maintainability smell gate' : 'advisory maintainability smell' };
+}
+
 export function classifyFinding(finding, options = {}) {
-  const enforcement = options.enforcement || 'standard';
+  const { enforcement, blockSmells } = options;
   const advisoryPlugins = options.advisoryPlugins || new Set();
-  const blockSmells = Boolean(options.blockSmells);
 
   if (enforcement === 'report-only') {
     return { blocking: false, reason: 'report-only mode' };
@@ -728,13 +692,7 @@ export function classifyFinding(finding, options = {}) {
     return { blocking: false, reason: `advisory plugin (${finding.plugin})` };
   }
 
-  if (finding.plugin === 'qlty') {
-    const shouldBlockSmell = (blockSmells || enforcement === 'strict') && DEFAULT_SMELL_BLOCK_RULES.has(finding.ruleId);
-    return {
-      blocking: shouldBlockSmell,
-      reason: shouldBlockSmell ? 'maintainability smell gate' : 'advisory maintainability smell',
-    };
-  }
+  if (finding.plugin === 'qlty') return classifySmell(finding, blockSmells, enforcement);
 
   if (finding.level === 'error') {
     return { blocking: true, reason: 'high-confidence error finding' };
