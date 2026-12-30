@@ -32,6 +32,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Use Node.js with built-in coverage thresholds
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -44,8 +45,12 @@ jobs:
         run: |
           set -euo pipefail
           node --test --experimental-test-coverage \
-            --test-coverage-include='scripts/quality-gate.mjs' --test-coverage-lines=90 \
-            scripts/quality-gate.test.mjs scripts/governance-policy.test.mjs
+            --test-coverage-include='scripts/quality-gate.mjs' \
+            --test-coverage-include='scripts/quality-self-check.mjs' --test-coverage-lines=90 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/controller.lcov" \
+            --test-reporter=junit --test-reporter-destination="$RUNNER_TEMP/controller.xml" \
+            scripts/quality-gate.test.mjs scripts/governance-policy.test.mjs scripts/quality-self-check.test.mjs
 
       - name: Validate governance JSON schemas
         shell: bash
@@ -115,3 +120,23 @@ jobs:
             fi
             (cd "$dir" && qlty config validate --no-upgrade-check)
           done
+
+      - name: Check changed controller lines, executed tests and complexity
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Pushes and dispatches still enforce coverage per file and the JUnit checks.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            BASE_SHA=HEAD
+          fi
+          : "${BASE_SHA:?Missing pull request base}"
+          gate="$RUNNER_TEMP/fixture-ts"
+          git diff --no-ext-diff --no-renames --unified=0 "$BASE_SHA" HEAD -- \
+            scripts/quality-gate.mjs scripts/quality-self-check.mjs > "$RUNNER_TEMP/controller.diff"
+          git show "$BASE_SHA:scripts/quality-gate.mjs" > "$gate/before.mjs"
+          cp scripts/quality-gate.mjs scripts/quality-self-check.mjs "$gate/"
+          (cd "$gate" && qlty metrics --functions --no-upgrade-check \
+            before.mjs quality-gate.mjs quality-self-check.mjs) > "$RUNNER_TEMP/controller.metrics"
+          node scripts/quality-self-check.mjs "$RUNNER_TEMP"
