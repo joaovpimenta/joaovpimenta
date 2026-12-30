@@ -94,7 +94,7 @@ export function normalizeRepoPath(filePath, workspaceRoot = '') {
   return normalized.replace(/^\/+/, '');
 }
 
-export function parseSarif(rawContent, label = 'SARIF') {
+function readSarif(rawContent, label) {
   const text = stripBomAndDecode(rawContent).trim();
   if (!text) {
     throw new Error(`${label} report is empty.`);
@@ -109,80 +109,61 @@ export function parseSarif(rawContent, label = 'SARIF') {
     throw new Error(`${label} report is missing a valid "runs" array.`);
   }
 
-  const findings = [];
-  for (const run of parsed.runs) {
-    const driverName = String(run?.tool?.driver?.name || 'unknown').toLowerCase();
-    for (const result of run?.results || []) {
-      const ruleId = String(result?.ruleId || 'unknown');
-      const [prefix] = ruleId.includes(':') ? ruleId.split(':', 2) : [driverName];
-      const plugin = prefix.toLowerCase();
-      const level = normalizeLevel(result?.level);
-      const categories = (result?.taxa || [])
-        .map((taxon) => String(taxon?.id || '').toLowerCase())
-        .filter(Boolean);
-      const location = result?.locations?.[0]?.physicalLocation;
-      const file = String(location?.artifactLocation?.uri || '');
-      const line = Number.isInteger(location?.region?.startLine) ? location.region.startLine : null;
-      const isSecret = isSecretFinding(plugin, ruleId, categories);
-      const rawMessage = String(result?.message?.text || '');
-      const message = isSecret
-        ? '[REDACTED secret finding — inspect locally; raw secret value suppressed]'
-        : redactText(rawMessage).replace(/\s+/g, ' ').trim();
+  return parsed;
+}
 
-      findings.push({
-        plugin,
-        ruleId,
-        level,
-        categories,
-        file,
-        line,
-        message,
-        isSecret,
-      });
+const secretMessage = '[REDACTED secret finding — inspect locally; raw secret value suppressed]';
+
+function sarifRule(result, driverName) {
+  const ruleId = String(result?.ruleId || 'unknown');
+  const prefix = ruleId.includes(':') ? ruleId.split(':', 1)[0] : driverName;
+  const plugin = prefix.toLowerCase();
+  const categories = (result?.taxa || [])
+    .map((taxon) => String(taxon?.id || '').toLowerCase())
+    .filter(Boolean);
+  return { plugin, ruleId, categories, isSecret: isSecretFinding(plugin, ruleId, categories) };
+}
+
+function* sarifResults(parsed) {
+  for (const run of parsed.runs) {
+    const driverName = String(run?.tool?.driver?.name || 'unknown');
+    for (const result of run?.results || []) {
+      yield { result, rule: sarifRule(result, driverName) };
     }
   }
+}
 
+export function parseSarif(rawContent, label = 'SARIF') {
+  const findings = [];
+  for (const { result, rule } of sarifResults(readSarif(rawContent, label))) {
+    const { plugin, ruleId, categories, isSecret } = rule;
+    const level = normalizeLevel(result?.level);
+    const location = result?.locations?.[0]?.physicalLocation;
+    const file = String(location?.artifactLocation?.uri || '');
+    const line = Number.isInteger(location?.region?.startLine) ? location.region.startLine : null;
+    const message = isSecret ? secretMessage : redactText(String(result?.message?.text || '')).replace(/\s+/g, ' ').trim();
+    findings.push({ plugin, ruleId, level, categories, file, line, message, isSecret });
+  }
   return findings;
 }
 
 export function sanitizeSarif(rawContent) {
-  const text = stripBomAndDecode(rawContent).trim();
-  if (!text) return null;
   let parsed;
   try {
-    parsed = JSON.parse(text);
+    parsed = readSarif(rawContent, 'SARIF');
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.runs)) return null;
 
-  for (const run of parsed.runs) {
-    const driverName = String(run?.tool?.driver?.name || 'unknown').toLowerCase();
-    for (const result of run?.results || []) {
-      const ruleId = String(result?.ruleId || 'unknown');
-      const [prefix] = ruleId.includes(':') ? ruleId.split(':', 2) : [driverName];
-      const plugin = prefix.toLowerCase();
-      const categories = (result?.taxa || [])
-        .map((taxon) => String(taxon?.id || '').toLowerCase())
-        .filter(Boolean);
-      const isSecret = isSecretFinding(plugin, ruleId, categories);
-
-      if (result.message && typeof result.message.text === 'string') {
-        result.message.text = isSecret
-          ? '[REDACTED secret finding — inspect locally; raw secret value suppressed]'
-          : redactText(result.message.text);
-      }
-
-      for (const loc of result.locations || []) {
-        const region = loc?.physicalLocation?.region;
-        if (region && region.snippet) {
-          delete region.snippet;
-        }
-      }
-      if (result.partialFingerprints && isSecret) {
-        delete result.partialFingerprints;
-      }
+  for (const { result, rule } of sarifResults(parsed)) {
+    if (typeof result.message?.text === 'string') {
+      result.message.text = rule.isSecret ? secretMessage : redactText(result.message.text);
     }
+    for (const loc of result.locations || []) {
+      const region = loc?.physicalLocation?.region;
+      if (region?.snippet) delete region.snippet;
+    }
+    if (result.partialFingerprints && rule.isSecret) delete result.partialFingerprints;
   }
   return `${JSON.stringify(parsed, null, 2)}\n`;
 }
@@ -279,6 +260,13 @@ function parseXmlAttrs(attrString) {
   return attrs;
 }
 
+function readLcovLine(files, file, record) {
+  const [number, count] = record.slice(3).split(',');
+  const line = Number.parseInt(number, 10);
+  const hits = Number.parseInt(count, 10);
+  if (Number.isFinite(hits)) mergeLineHit(files, file, line, Math.max(0, hits));
+}
+
 export function parseLcov(rawContent, workspaceRoot = '') {
   const text = stripBomAndDecode(rawContent || '');
   const files = new Map();
@@ -298,53 +286,36 @@ export function parseLcov(rawContent, workspaceRoot = '') {
       currentFile = null;
       continue;
     }
-    if (currentFile && line.startsWith('DA:')) {
-      const parts = line.slice(3).split(',');
-      const lineNumber = Number.parseInt(parts[0], 10);
-      const hits = Number.parseInt(parts[1], 10);
-      if (Number.isInteger(lineNumber) && Number.isFinite(hits)) {
-        mergeLineHit(files, currentFile, lineNumber, Math.max(0, hits));
-      }
-    }
+    if (currentFile && line.startsWith('DA:')) readLcovLine(files, currentFile, line);
   }
 
   return { format: 'lcov', files };
 }
 
+function readJacocoSource(files, key, body) {
+  if (!files.has(key)) files.set(key, new Map());
+  for (const [, attrs] of body.matchAll(/<line\b([^>]*)\/?>/gi)) {
+    const { nr, ci, mi } = parseXmlAttrs(attrs);
+    const covered = Number.parseInt(ci, 10);
+    const missed = Number.parseInt(mi, 10);
+    if (covered > 0 || missed > 0) {
+      mergeLineHit(files, key, Number.parseInt(nr, 10), covered > 0 ? covered : 0);
+    }
+  }
+}
+
 export function parseJacocoXml(rawContent, workspaceRoot = '') {
   const text = stripBomAndDecode(rawContent || '');
   const files = new Map();
-
-  const packageRe = /<package\b([^>]*)>([\s\S]*?)<\/package>/gi;
-  let pkgMatch;
-  while ((pkgMatch = packageRe.exec(text)) !== null) {
-    const pkgAttrs = parseXmlAttrs(pkgMatch[1]);
-    const pkgName = String(pkgAttrs.name || '').replace(/^\/+|\/+$/g, '');
-    const pkgBody = pkgMatch[2];
-
-    const sourceFileRe = /<sourcefile\b([^>]*)>([\s\S]*?)<\/sourcefile>/gi;
-    let sfMatch;
-    while ((sfMatch = sourceFileRe.exec(pkgBody)) !== null) {
-      const sfAttrs = parseXmlAttrs(sfMatch[1]);
-      const sfName = String(sfAttrs.name || '').trim();
-      if (!sfName) continue;
-      const key = normalizeRepoPath(pkgName ? `${pkgName}/${sfName}` : sfName, workspaceRoot);
-      if (!files.has(key)) files.set(key, new Map());
-
-      const lineRe = /<line\b([^>]*)\/?>/gi;
-      let lineMatch;
-      while ((lineMatch = lineRe.exec(sfMatch[2])) !== null) {
-        const lineAttrs = parseXmlAttrs(lineMatch[1]);
-        const nr = Number.parseInt(lineAttrs.nr, 10);
-        const ci = Number.parseInt(lineAttrs.ci ?? '0', 10);
-        const mi = Number.parseInt(lineAttrs.mi ?? '0', 10);
-        if (Number.isInteger(nr) && (ci > 0 || mi > 0)) {
-          mergeLineHit(files, key, nr, ci > 0 ? ci : 0);
-        }
-      }
+  for (const [, attrs, body] of text.matchAll(/<package\b([^>]*)>([\s\S]*?)<\/package>/gi)) {
+    const pkg = String(parseXmlAttrs(attrs).name || '').replace(/^\/+|\/+$/g, '');
+    for (const [, source, content] of body.matchAll(/<sourcefile\b([^>]*)>([\s\S]*?)<\/sourcefile>/gi)) {
+      const name = String(parseXmlAttrs(source).name || '').trim();
+      if (!name) continue;
+      const file = normalizeRepoPath(pkg ? `${pkg}/${name}` : name, workspaceRoot);
+      readJacocoSource(files, file, content);
     }
   }
-
   return { format: 'jacoco', files };
 }
 
@@ -375,26 +346,19 @@ export function parseCoberturaXml(rawContent, workspaceRoot = '') {
   return { format: 'cobertura', files };
 }
 
+function* coverageParsers(text, fileName) {
+  if (fileName.endsWith('.info') || /^TN:|^SF:/m.test(text)) yield parseLcov;
+  if (/<report\b/i.test(text) && /<sourcefile\b/i.test(text)) yield parseJacocoXml;
+  if (/<coverage\b/i.test(text) && /<class\b/i.test(text)) yield parseCoberturaXml;
+}
+
 export function detectAndParseCoverage(rawContent, fileName = '', workspaceRoot = '') {
   const text = stripBomAndDecode(rawContent || '').trim();
   if (!text) return null;
-
-  const lower = String(fileName || '').toLowerCase();
-  if (lower.endsWith('.info') || /^TN:|^SF:/m.test(text)) {
-    const parsed = parseLcov(text, workspaceRoot);
+  for (const parse of coverageParsers(text, String(fileName || '').toLowerCase())) {
+    const parsed = parse(text, workspaceRoot);
     if (parsed.files.size > 0) return parsed;
   }
-
-  if (/<report\b/i.test(text) && /<sourcefile\b/i.test(text)) {
-    const parsed = parseJacocoXml(text, workspaceRoot);
-    if (parsed.files.size > 0) return parsed;
-  }
-
-  if (/<coverage\b/i.test(text) && /<class\b/i.test(text)) {
-    const parsed = parseCoberturaXml(text, workspaceRoot);
-    if (parsed.files.size > 0) return parsed;
-  }
-
   return null;
 }
 
@@ -494,25 +458,25 @@ function findCoverageForDiffFile(diffFile, coverageFilesMap) {
   return bestMatch;
 }
 
-export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
+function totalCoverage(files) {
   let totalLinesFound = 0;
   let totalLinesHit = 0;
-  const filesMap = mergedCoverage?.files || new Map();
-
-  for (const lineMap of filesMap.values()) {
-    for (const hits of lineMap.values()) {
+  for (const lines of files.values()) {
+    for (const hits of lines.values()) {
       totalLinesFound++;
       if (hits > 0) totalLinesHit++;
     }
   }
-
   const totalPct = totalLinesFound > 0 ? (100 * totalLinesHit) / totalLinesFound : null;
+  return { totalLinesFound, totalLinesHit, totalPct };
+}
 
+function diffCoverage(filesMap, diffAddedByFile) {
   let diffLinesFound = 0;
   let diffLinesHit = 0;
   const uncoveredDiffLines = [];
 
-  if (diffAddedByFile instanceof Map && diffAddedByFile.size > 0) {
+  if (diffAddedByFile instanceof Map) {
     for (const [diffFile, lineSet] of diffAddedByFile.entries()) {
       const covLines = findCoverageForDiffFile(diffFile, filesMap);
       if (!covLines) continue;
@@ -530,16 +494,16 @@ export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
 
   const diffPct = diffLinesFound > 0 ? (100 * diffLinesHit) / diffLinesFound : null;
 
+  return { diffLinesFound, diffLinesHit, diffPct, uncoveredDiffLines };
+}
+
+export function computeCoverageMetrics(mergedCoverage, diffAddedByFile = null) {
+  const files = mergedCoverage?.files || new Map();
   return {
     formats: mergedCoverage?.formats || [],
-    filesTracked: filesMap.size,
-    totalLinesFound,
-    totalLinesHit,
-    totalPct,
-    diffLinesFound,
-    diffLinesHit,
-    diffPct,
-    uncoveredDiffLines,
+    filesTracked: files.size,
+    ...totalCoverage(files),
+    ...diffCoverage(files, diffAddedByFile),
   };
 }
 
@@ -695,14 +659,10 @@ export function discoverTestReports(rootDir, workspaceRoot = '') {
 export function mergeJunitReports(reports) {
   if (!reports || reports.length === 0) return null;
   const agg = { suites: 0, total: 0, passed: 0, failures: 0, errors: 0, skipped: 0 };
-  for (const r of reports) {
-    if (!r) continue;
-    agg.suites += r.suites || 0;
-    agg.total += r.total || 0;
-    agg.passed += r.passed || 0;
-    agg.failures += r.failures || 0;
-    agg.errors += r.errors || 0;
-    agg.skipped += r.skipped || 0;
+  const counts = Object.keys(agg);
+  for (const report of reports) {
+    if (!report) continue;
+    for (const count of counts) agg[count] += report[count] || 0;
   }
   return { ...agg, executed: Math.max(0, agg.total - agg.skipped) };
 }
@@ -711,10 +671,14 @@ export function mergeJunitReports(reports) {
 // Gate classification & evaluation
 // ---------------------------------------------------------------------------
 
+function classifySmell(finding, blockSmells, enforcement) {
+  const blocking = (blockSmells || enforcement === 'strict') && DEFAULT_SMELL_BLOCK_RULES.has(finding.ruleId);
+  return { blocking, reason: blocking ? 'maintainability smell gate' : 'advisory maintainability smell' };
+}
+
 export function classifyFinding(finding, options = {}) {
-  const enforcement = options.enforcement || 'standard';
+  const { enforcement, blockSmells } = options;
   const advisoryPlugins = options.advisoryPlugins || new Set();
-  const blockSmells = Boolean(options.blockSmells);
 
   if (enforcement === 'report-only') {
     return { blocking: false, reason: 'report-only mode' };
@@ -728,13 +692,7 @@ export function classifyFinding(finding, options = {}) {
     return { blocking: false, reason: `advisory plugin (${finding.plugin})` };
   }
 
-  if (finding.plugin === 'qlty') {
-    const shouldBlockSmell = (blockSmells || enforcement === 'strict') && DEFAULT_SMELL_BLOCK_RULES.has(finding.ruleId);
-    return {
-      blocking: shouldBlockSmell,
-      reason: shouldBlockSmell ? 'maintainability smell gate' : 'advisory maintainability smell',
-    };
-  }
+  if (finding.plugin === 'qlty') return classifySmell(finding, blockSmells, enforcement);
 
   if (finding.level === 'error') {
     return { blocking: true, reason: 'high-confidence error finding' };
@@ -1011,7 +969,24 @@ export function formatMarkdownSummary(report) {
     `- **Findings:** ${report.counts.total} static (${report.counts.blocking} total blocking, ${report.counts.advisory} advisory, ${report.counts.secrets} secret)`,
   );
   lines.push('');
+  appendWarnings(lines, report);
+  appendTestResults(lines, report);
+  appendPluginCounts(lines, report);
+  appendFindings(lines, report.blockingFindings, {
+    title: 'Blocking Findings',
+    limit: 25,
+    more: n => `Showing first 25 of ${n} blocking findings. Inspect the uploaded SARIF artifact for the complete list.`,
+  });
+  appendFindings(lines, report.advisoryFindings, {
+    title: 'Advisory Findings (Top 15)',
+    limit: 15,
+    more: n => `Showing first 15 of ${n} advisory findings.`,
+  });
+  appendComplexity(lines, report.metrics);
+  return lines.join('\n');
+}
 
+function appendWarnings(lines, report) {
   if (report.systemErrors.length > 0) {
     lines.push('### System / Tool Errors (Fail-Closed)');
     lines.push('');
@@ -1031,52 +1006,56 @@ export function formatMarkdownSummary(report) {
     }
     lines.push('');
   }
+}
 
-  if (report.coverage || report.testSuite) {
-    lines.push('### Coverage & Test Suite');
+function totalCoverageRow(coverage) {
+  const min = coverage.thresholds?.total;
+  const value = coverage.totalPct !== null
+    ? `${displayCoverage(coverage.totalPct, min)} (${coverage.totalLinesHit}/${coverage.totalLinesFound})`
+    : 'N/A';
+  const ok = min === null || (coverage.totalPct !== null && coverage.totalPct >= min);
+  return `| Total line coverage | ${value} | ${min !== null ? `>= ${min}%` : '-'} | ${ok ? 'PASS' : 'FAIL'} |`;
+}
+
+function diffCoverageRow(coverage, violations) {
+  const min = coverage.thresholds?.diff;
+  const value = coverage.diffLinesFound > 0
+    ? `${displayCoverage(coverage.diffPct, min)} (${coverage.diffLinesHit}/${coverage.diffLinesFound})`
+    : 'N/A (0 executable diff lines)';
+  const failed = coverage.diffUnavailable || violations.some((item) => item.category === 'coverage-diff');
+  const status = failed ? 'FAIL' : coverage.diffLinesFound ? 'PASS' : 'N/A';
+  return `| New-code (diff) coverage | ${value} | ${min !== null ? `>= ${min}%` : '-'} | ${status} |`;
+}
+
+function testSuiteRow(suite) {
+  const min = suite.minTests ?? 0;
+  const ok = suite.executed >= min && suite.failures === 0 && suite.errors === 0
+    && (suite.allowSkippedTests || suite.skipped === 0);
+  const counts = `${suite.passed} passed, ${suite.failures} failed, ${suite.errors} errors, ${suite.skipped} skipped`;
+  return `| Tests executed (JUnit) | ${suite.executed} (${counts}) | >= ${min} | ${ok ? 'PASS' : 'FAIL'} |`;
+}
+
+function appendTestResults(lines, { coverage, gateViolations, testSuite }) {
+  if (!coverage && !testSuite) return;
+  lines.push('### Coverage & Test Suite', '', '| Metric | Value | Threshold | Status |', '|---|---:|---:|---|');
+  if (coverage) lines.push(totalCoverageRow(coverage), diffCoverageRow(coverage, gateViolations));
+  if (testSuite) lines.push(testSuiteRow(testSuite));
+  lines.push('');
+  const uncovered = coverage?.uncoveredDiffLines;
+  if (uncovered?.length > 0) {
+    lines.push('#### Uncovered New / Modified Lines (Top 25)');
     lines.push('');
-    lines.push('| Metric | Value | Threshold | Status |');
-    lines.push('|---|---:|---:|---|');
-    if (report.coverage) {
-      const totalVal = report.coverage.totalPct !== null
-        ? `${displayCoverage(report.coverage.totalPct, report.coverage.thresholds?.total)} (${report.coverage.totalLinesHit}/${report.coverage.totalLinesFound})`
-        : 'N/A';
-      const totalMin = report.coverage.thresholds?.total;
-      const totalOk = totalMin === null || (report.coverage.totalPct !== null && report.coverage.totalPct >= totalMin);
-      lines.push(`| Total line coverage | ${totalVal} | ${totalMin !== null ? `>= ${totalMin}%` : '-'} | ${totalOk ? 'PASS' : 'FAIL'} |`);
-
-      const diffMin = report.coverage.thresholds?.diff;
-      const diffVal = report.coverage.diffLinesFound > 0
-        ? `${displayCoverage(report.coverage.diffPct, diffMin)} (${report.coverage.diffLinesHit}/${report.coverage.diffLinesFound})`
-        : 'N/A (0 executable diff lines)';
-      const diffFailed = report.coverage.diffUnavailable || report.gateViolations.some((item) => item.category === 'coverage-diff');
-      const diffStatus = diffFailed ? 'FAIL' : report.coverage.diffLinesFound ? 'PASS' : 'N/A';
-      lines.push(`| New-code (diff) coverage | ${diffVal} | ${diffMin !== null ? `>= ${diffMin}%` : '-'} | ${diffStatus} |`);
+    for (const item of uncovered.slice(0, 25)) {
+      lines.push(`- \`${escapeMd(item.file)}:${item.line}\``);
     }
-    if (report.testSuite) {
-      const testOk = report.testSuite.executed >= (report.testSuite.minTests ?? 0)
-        && report.testSuite.failures === 0
-        && report.testSuite.errors === 0
-        && (report.testSuite.allowSkippedTests || report.testSuite.skipped === 0);
-      lines.push(
-        `| Tests executed (JUnit) | ${report.testSuite.executed} (${report.testSuite.passed} passed, ${report.testSuite.failures} failed, ${report.testSuite.errors} errors, ${report.testSuite.skipped} skipped) | >= ${report.testSuite.minTests ?? 0} | ${testOk ? 'PASS' : 'FAIL'} |`,
-      );
+    if (uncovered.length > 25) {
+      lines.push(`- _...and ${uncovered.length - 25} more uncovered diff lines._`);
     }
     lines.push('');
-
-    if (report.coverage?.uncoveredDiffLines?.length > 0) {
-      lines.push('#### Uncovered New / Modified Lines (Top 25)');
-      lines.push('');
-      for (const item of report.coverage.uncoveredDiffLines.slice(0, 25)) {
-        lines.push(`- \`${escapeMd(item.file)}:${item.line}\``);
-      }
-      if (report.coverage.uncoveredDiffLines.length > 25) {
-        lines.push(`- _...and ${report.coverage.uncoveredDiffLines.length - 25} more uncovered diff lines._`);
-      }
-      lines.push('');
-    }
   }
+}
 
+function appendPluginCounts(lines, report) {
   const pluginEntries = Object.entries(report.counts.byPlugin).sort((a, b) => b[1].total - a[1].total);
   if (pluginEntries.length > 0) {
     lines.push('### Findings by Analyzer');
@@ -1088,66 +1067,43 @@ export function formatMarkdownSummary(report) {
     }
     lines.push('');
   }
+}
 
-  if (report.blockingFindings.length > 0) {
-    lines.push('### Blocking Findings');
+function appendFindings(lines, findings, { title, limit, more }) {
+  if (!findings.length) return;
+  lines.push(`### ${title}`, '', '| Location | Rule | Level | Message |', '|---|---|---|---|');
+  for (const item of findings.slice(0, limit)) {
+    const loc = item.file && item.line ? `${item.file}:${item.line}` : item.file || '-';
+    lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
+  }
+  if (findings.length > limit) lines.push('', `_${more(findings.length)}_`);
+  lines.push('');
+}
+
+function appendComplexityRows(lines, functions) {
+  lines.push('| File | Function | Cyclomatic | Cognitive | LOC |', '|---|---|---:|---:|---:|');
+  for (const fn of functions) {
+    lines.push(`| \`${escapeMd(fn.file)}\` | \`${escapeMd(fn.name)}\` | ${fn.cyclo} | ${fn.cognitive} | ${fn.loc} |`);
+  }
+  lines.push('');
+}
+
+function appendComplexity(lines, metrics) {
+  if (metrics?.cyclomaticViolations?.length > 0) {
+    lines.push(`### Cyclomatic Complexity Violations (> ${metrics.maxCyclomatic})`);
     lines.push('');
-    lines.push('| Location | Rule | Level | Message |');
-    lines.push('|---|---|---|---|');
-    for (const item of report.blockingFindings.slice(0, 25)) {
-      const loc = item.file ? `${item.file}${item.line ? `:${item.line}` : ''}` : '-';
-      lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
-    }
-    if (report.blockingFindings.length > 25) {
-      lines.push('');
-      lines.push(`_Showing first 25 of ${report.blockingFindings.length} blocking findings. Inspect the uploaded SARIF artifact for the complete list._`);
-    }
-    lines.push('');
+    appendComplexityRows(lines, metrics.cyclomaticViolations.slice(0, 20));
   }
 
-  if (report.advisoryFindings.length > 0) {
-    lines.push('### Advisory Findings (Top 15)');
-    lines.push('');
-    lines.push('| Location | Rule | Level | Message |');
-    lines.push('|---|---|---|---|');
-    for (const item of report.advisoryFindings.slice(0, 15)) {
-      const loc = item.file ? `${item.file}${item.line ? `:${item.line}` : ''}` : '-';
-      lines.push(`| \`${escapeMd(loc)}\` | \`${escapeMd(item.ruleId)}\` | ${item.level} | ${escapeMd(item.message)} |`);
-    }
-    if (report.advisoryFindings.length > 15) {
-      lines.push('');
-      lines.push(`_Showing first 15 of ${report.advisoryFindings.length} advisory findings._`);
-    }
-    lines.push('');
-  }
-
-  if (report.metrics?.cyclomaticViolations?.length > 0) {
-    lines.push(`### Cyclomatic Complexity Violations (> ${report.metrics.maxCyclomatic})`);
-    lines.push('');
-    lines.push('| File | Function | Cyclomatic | Cognitive | LOC |');
-    lines.push('|---|---|---:|---:|---:|');
-    for (const fn of report.metrics.cyclomaticViolations.slice(0, 20)) {
-      lines.push(`| \`${escapeMd(fn.file)}\` | \`${escapeMd(fn.name)}\` | ${fn.cyclo} | ${fn.cognitive} | ${fn.loc} |`);
-    }
-    lines.push('');
-  }
-
-  if (report.metrics && report.metrics.topHotspots.length > 0) {
+  if (metrics && metrics.topHotspots.length > 0) {
     lines.push('### Complexity Hotspots');
     lines.push('');
     lines.push(
-      `Analyzed **${report.metrics.totalFunctions}** functions — **${report.metrics.overCyclo10}** with cyclomatic > 10, **${report.metrics.overCognitive15}** with cognitive > 15.`,
+      `Analyzed **${metrics.totalFunctions}** functions — **${metrics.overCyclo10}** with cyclomatic > 10, **${metrics.overCognitive15}** with cognitive > 15.`,
     );
     lines.push('');
-    lines.push('| File | Function | Cyclomatic | Cognitive | LOC |');
-    lines.push('|---|---|---:|---:|---:|');
-    for (const fn of report.metrics.topHotspots) {
-      lines.push(`| \`${escapeMd(fn.file)}\` | \`${escapeMd(fn.name)}\` | ${fn.cyclo} | ${fn.cognitive} | ${fn.loc} |`);
-    }
-    lines.push('');
+    appendComplexityRows(lines, metrics.topHotspots);
   }
-
-  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,119 +1348,112 @@ function requiredChoiceEnv(name, allowed, errors) {
   return value;
 }
 
-function runCli() {
-  const envErrors = [];
-  const scope = requiredChoiceEnv('QUALITY_SCOPE', VALID_SCOPES, envErrors);
-  const enforcement = requiredChoiceEnv('QUALITY_ENFORCEMENT', VALID_ENFORCEMENTS, envErrors);
-  const qltyVersion = requiredChoiceEnv('QUALITY_QLTY_VERSION', null, envErrors);
-  const smellsEnabledRaw = requiredChoiceEnv('QUALITY_SMELLS_ENABLED', VALID_BOOLEANS, envErrors);
-  const metricsEnabledRaw = requiredChoiceEnv('QUALITY_METRICS_ENABLED', VALID_BOOLEANS, envErrors);
-  const coverageMode = requiredChoiceEnv('QUALITY_COVERAGE_MODE', VALID_COVERAGE_MODES, envErrors);
-
+function cliComplexityLimit(envErrors) {
   const maxCyclomaticRaw = String(process.env.QUALITY_MAX_CYCLOMATIC ?? '').trim();
   if (!maxCyclomaticRaw) {
     envErrors.push('Variável obrigatória ausente na execução do gate: `QUALITY_MAX_CYCLOMATIC` (`1..100` ou `off`).');
   } else if (maxCyclomaticRaw !== 'off' && (!/^[0-9]+$/.test(maxCyclomaticRaw) || Number(maxCyclomaticRaw) < 1 || Number(maxCyclomaticRaw) > 100)) {
     envErrors.push(`Valor inválido em \`QUALITY_MAX_CYCLOMATIC\`: \`${maxCyclomaticRaw}\`.`);
   }
+  return numEnv('QUALITY_MAX_CYCLOMATIC', null);
+}
 
-  const blockSmellsRaw = String(process.env.QUALITY_BLOCK_SMELLS ?? 'false').trim();
-  if (!VALID_BOOLEANS.has(blockSmellsRaw)) {
-    envErrors.push(`Valor inválido em \`QUALITY_BLOCK_SMELLS\`: \`${blockSmellsRaw}\`.`);
+function cliBoolean(name, fallback, errors) {
+  const value = String(process.env[name] ?? fallback).trim();
+  if (!VALID_BOOLEANS.has(value)) errors.push(`Valor inválido em \`${name}\`: \`${value}\`.`);
+  return value === 'true';
+}
+
+function cliMinimum(name, valid, errors) {
+  const raw = String(process.env[name] ?? '').trim();
+  if (raw && valid(raw)) return Number(raw);
+  errors.push(`Variável obrigatória ausente ou inválida: \`${name}\` (\`${raw || 'vazio'}\`).`);
+  return null;
+}
+
+function cliCoverageLimits(mode, errors) {
+  if (mode !== 'required') return { minCoverageTotal: null, minCoverageDiff: null, minTests: null };
+  const percent = value => PERCENT_RE.test(value);
+  const positiveInteger = value => /^[0-9]+$/.test(value) && Number(value) >= 1;
+  return {
+    minCoverageTotal: cliMinimum('QUALITY_MIN_COVERAGE_TOTAL', percent, errors),
+    minCoverageDiff: cliMinimum('QUALITY_MIN_COVERAGE_DIFF', percent, errors),
+    minTests: cliMinimum('QUALITY_MIN_TESTS', positiveInteger, errors),
+  };
+}
+
+function cliSettings(errors) {
+  const settings = {
+    scope: requiredChoiceEnv('QUALITY_SCOPE', VALID_SCOPES, errors),
+    enforcement: requiredChoiceEnv('QUALITY_ENFORCEMENT', VALID_ENFORCEMENTS, errors),
+    qltyVersion: requiredChoiceEnv('QUALITY_QLTY_VERSION', null, errors),
+    smellsEnabled: requiredChoiceEnv('QUALITY_SMELLS_ENABLED', VALID_BOOLEANS, errors) === 'true',
+    metricsEnabled: requiredChoiceEnv('QUALITY_METRICS_ENABLED', VALID_BOOLEANS, errors) === 'true',
+    coverageMode: requiredChoiceEnv('QUALITY_COVERAGE_MODE', VALID_COVERAGE_MODES, errors),
+    maxCyclomatic: cliComplexityLimit(errors),
+    blockSmells: cliBoolean('QUALITY_BLOCK_SMELLS', 'false', errors),
+    allowSkippedTests: cliBoolean('QUALITY_ALLOW_SKIPPED_TESTS', 'true', errors),
+    diffFailOnEmpty: cliBoolean('QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY', 'false', errors),
+  };
+  return { ...settings, ...cliCoverageLimits(settings.coverageMode, errors) };
+}
+
+function reportCliErrors(envErrors) {
+  const justification =
+    'A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas.';
+  console.error(`::error title=Esteira precisa ser corrigida::${justification}`);
+  for (const err of envErrors) {
+    console.error(`::error title=Variável obrigatória ausente ou inválida::${err}`);
   }
-
-  const allowSkippedRaw = String(process.env.QUALITY_ALLOW_SKIPPED_TESTS ?? 'true').trim();
-  if (!VALID_BOOLEANS.has(allowSkippedRaw)) {
-    envErrors.push(`Valor inválido em \`QUALITY_ALLOW_SKIPPED_TESTS\`: \`${allowSkippedRaw}\`.`);
+  const summaryPath = process.env.QUALITY_SUMMARY_PATH || process.env.GITHUB_STEP_SUMMARY;
+  if (summaryPath) {
+    fs.appendFileSync(
+      summaryPath,
+      `${formatConfigErrorSummary({ valid: false, justification, problems: envErrors })}\n`,
+      'utf8',
+    );
   }
+  process.exitCode = 1;
+}
 
-  const diffFailOnEmptyRaw = String(process.env.QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY ?? 'false').trim();
-  if (!VALID_BOOLEANS.has(diffFailOnEmptyRaw)) {
-    envErrors.push(`Valor inválido em \`QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY\`: \`${diffFailOnEmptyRaw}\`.`);
-  }
-
-  let minCoverageTotal = null;
-  let minCoverageDiff = null;
-  let minTests = null;
-  if (coverageMode === 'required') {
-    const rawTotal = String(process.env.QUALITY_MIN_COVERAGE_TOTAL ?? '').trim();
-    const rawDiff = String(process.env.QUALITY_MIN_COVERAGE_DIFF ?? '').trim();
-    const rawTests = String(process.env.QUALITY_MIN_TESTS ?? '').trim();
-    if (!rawTotal || !PERCENT_RE.test(rawTotal)) {
-      envErrors.push(`Variável obrigatória ausente ou inválida: \`QUALITY_MIN_COVERAGE_TOTAL\` (\`${rawTotal || 'vazio'}\`).`);
-    } else {
-      minCoverageTotal = Number(rawTotal);
-    }
-    if (!rawDiff || !PERCENT_RE.test(rawDiff)) {
-      envErrors.push(`Variável obrigatória ausente ou inválida: \`QUALITY_MIN_COVERAGE_DIFF\` (\`${rawDiff || 'vazio'}\`).`);
-    } else {
-      minCoverageDiff = Number(rawDiff);
-    }
-    if (!rawTests || !/^[0-9]+$/.test(rawTests) || Number(rawTests) < 1) {
-      envErrors.push(`Variável obrigatória ausente ou inválida: \`QUALITY_MIN_TESTS\` (\`${rawTests || 'vazio'}\`).`);
-    } else {
-      minTests = Number(rawTests);
-    }
-  }
-
-  if (envErrors.length > 0) {
-    const justification =
-      'A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas.';
-    console.error(`::error title=Esteira precisa ser corrigida::${justification}`);
-    for (const err of envErrors) {
-      console.error(`::error title=Variável obrigatória ausente ou inválida::${err}`);
-    }
-    const summaryPath = process.env.QUALITY_SUMMARY_PATH || process.env.GITHUB_STEP_SUMMARY;
-    if (summaryPath) {
-      fs.appendFileSync(
-        summaryPath,
-        `${formatConfigErrorSummary({ valid: false, justification, problems: envErrors })}\n`,
-        'utf8',
-      );
-    }
-    process.exitCode = 1;
-    return;
-  }
-
+function cliInputs(coverageMode) {
   const workspaceRoot = process.env.QUALITY_WORKSPACE_ROOT || process.env.GITHUB_WORKSPACE || '';
   const discovered = coverageMode === 'required'
     ? discoverTestReports(process.env.QUALITY_TEST_REPORTS_DIR || '', workspaceRoot)
-    : { coverageReports: [], junitReports: [], coverageFiles: [], junitFiles: [] };
-
-  const checkSarifRaw = readOptionalFile(process.env.QUALITY_CHECK_SARIF);
-  const smellsSarifRaw = readOptionalFile(process.env.QUALITY_SMELLS_SARIF);
-  const diffRaw = readOptionalFile(process.env.QUALITY_DIFF_FILE);
-
-  const report = evaluateQualityGate({
-    scope,
-    enforcement,
-    qltyVersion,
-    baseRef: process.env.QUALITY_BASE_REF || null,
-    advisoryPlugins: (process.env.QUALITY_ADVISORY_PLUGINS || '').split(','),
-    blockSmells: blockSmellsRaw === 'true',
-    maxCyclomatic: numEnv('QUALITY_MAX_CYCLOMATIC', null),
-    coverageMode,
-    minCoverageTotal,
-    minCoverageDiff,
-    minTests,
-    allowSkippedTests: allowSkippedRaw === 'true',
-    diffFailOnEmpty: diffFailOnEmptyRaw === 'true',
+    : { coverageReports: [], junitReports: [] };
+  return {
     workspaceRoot,
     coverageReports: discovered.coverageReports,
     junitReports: discovered.junitReports,
     invalidReports: discovered.invalidReports,
-    diffRaw,
+    baseRef: process.env.QUALITY_BASE_REF || null,
+    advisoryPlugins: (process.env.QUALITY_ADVISORY_PLUGINS || '').split(','),
     configValidateExit: intEnv('QUALITY_CONFIG_VALIDATE_EXIT', 0),
     checkExit: intEnv('QUALITY_CHECK_EXIT'),
-    checkSarifRaw,
-    smellsEnabled: smellsEnabledRaw === 'true',
+    checkSarifRaw: readOptionalFile(process.env.QUALITY_CHECK_SARIF),
     smellsExit: intEnv('QUALITY_SMELLS_EXIT'),
-    smellsSarifRaw,
-    metricsEnabled: metricsEnabledRaw === 'true',
+    smellsSarifRaw: readOptionalFile(process.env.QUALITY_SMELLS_SARIF),
+    diffRaw: readOptionalFile(process.env.QUALITY_DIFF_FILE),
     metricsExit: intEnv('QUALITY_METRICS_EXIT', 0),
     metricsRaw: readOptionalFile(process.env.QUALITY_METRICS_FILE),
-  });
+  };
+}
 
+function writeCleanSarif(filename, raw) {
+  if (!filename || !raw) return;
+  const clean = sanitizeSarif(raw);
+  if (!clean) return;
+  fs.mkdirSync(path.dirname(filename), { recursive: true });
+  fs.writeFileSync(filename, clean, 'utf8');
+}
+
+function runCli() {
+  const errors = [];
+  const settings = cliSettings(errors);
+  if (errors.length) return reportCliErrors(errors);
+
+  const inputs = cliInputs(settings.coverageMode);
+  const report = evaluateQualityGate({ ...settings, ...inputs });
   const markdown = formatMarkdownSummary(report);
   const summaryPath = process.env.QUALITY_SUMMARY_PATH || process.env.GITHUB_STEP_SUMMARY;
   if (summaryPath) {
@@ -1517,23 +1466,8 @@ function runCli() {
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   }
 
-  const sanitizedCheckPath = process.env.QUALITY_SANITIZED_CHECK_SARIF;
-  if (sanitizedCheckPath && checkSarifRaw) {
-    const clean = sanitizeSarif(checkSarifRaw);
-    if (clean) {
-      fs.mkdirSync(path.dirname(sanitizedCheckPath), { recursive: true });
-      fs.writeFileSync(sanitizedCheckPath, clean, 'utf8');
-    }
-  }
-
-  const sanitizedSmellsPath = process.env.QUALITY_SANITIZED_SMELLS_SARIF;
-  if (sanitizedSmellsPath && smellsSarifRaw) {
-    const clean = sanitizeSarif(smellsSarifRaw);
-    if (clean) {
-      fs.mkdirSync(path.dirname(sanitizedSmellsPath), { recursive: true });
-      fs.writeFileSync(sanitizedSmellsPath, clean, 'utf8');
-    }
-  }
+  writeCleanSarif(process.env.QUALITY_SANITIZED_CHECK_SARIF, inputs.checkSarifRaw);
+  writeCleanSarif(process.env.QUALITY_SANITIZED_SMELLS_SARIF, inputs.smellsSarifRaw);
 
   console.log(
     `Qlty Gate: ${report.outcome} (scope=${report.scope}, enforcement=${report.enforcement}, blocking=${report.counts.blocking}, advisory=${report.counts.advisory}, errors=${report.systemErrors.length})`,

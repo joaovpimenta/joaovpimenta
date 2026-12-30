@@ -1044,3 +1044,65 @@ test('missing metrics, coverage and JUnit reports surface separately from disabl
   assert.equal(inactive.checks.coverage, 'skipped');
   assert.equal(inactive.checks.tests, 'skipped');
 });
+
+test('parsing and sanitization agree on driver fallback, rule prefix and secret taxon', () => {
+  const results = [
+    finding({ ruleId: 'unprefixed', message: 'private-by-driver' }),
+    finding({ ruleId: 'demo:public', message: 'visible' }),
+    finding({ ruleId: 'demo:label', message: 'private-by-label', taxa: ['SeCrEt'] }),
+  ];
+  const raw = JSON.stringify({ runs: [{ tool: { driver: { name: 'GitLeaks' } }, results }] });
+  const findings = parseSarif(raw);
+  assert.deepEqual(findings.map(f => [f.plugin, f.isSecret]), [['gitleaks', true], ['demo', false], ['demo', true]]);
+  const clean = sanitizeSarif(raw);
+  assert.doesNotMatch(clean, /private-by-/);
+  assert.deepEqual(JSON.parse(clean).runs[0].results.map(r => r.message.text), findings.map(f => f.message));
+  assert.equal(findings[1].message, 'visible');
+});
+
+test('the summary caps each findings table separately and keeps the complete JSON counts', () => {
+  const set = (plugin, count) => Array.from({ length: count }, (_, n) =>
+    finding({ ruleId: `${plugin}:id-${n + 1}`, level: 'error' }));
+  const report = measuredGate({ checkExit: 1, checkSarifRaw: sarif([...set('demo', 26), ...set('ripgrep', 16)]) });
+  const summary = formatMarkdownSummary(report);
+  assert.equal(report.blockingFindings.length, 26);
+  assert.equal(report.advisoryFindings.length, 16);
+  assert.match(summary, /Showing first 25 of 26 blocking findings/);
+  assert.match(summary, /Showing first 15 of 16 advisory findings/);
+  assert.match(summary, /demo:id-25/);
+  assert.match(summary, /ripgrep:id-15/);
+  assert.doesNotMatch(summary, /demo:id-26|ripgrep:id-16/);
+});
+
+test('CLI lists every invalid limit before evaluating or emitting a findings report', (t) => {
+  const { run, env } = strictCli(t);
+  const invalid = {
+    QUALITY_MAX_CYCLOMATIC: '101', QUALITY_BLOCK_SMELLS: '1', QUALITY_ALLOW_SKIPPED_TESTS: 'yes',
+    QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY: 'no', QUALITY_MIN_COVERAGE_TOTAL: '101',
+    QUALITY_MIN_COVERAGE_DIFF: '', QUALITY_MIN_TESTS: '0',
+  };
+  Object.assign(env, invalid);
+  const cli = run();
+  assert.equal(cli.status, 1);
+  const summary = fs.readFileSync(env.QUALITY_SUMMARY_PATH, 'utf8');
+  for (const key of Object.keys(invalid)) {
+    assert.ok(cli.stderr.includes(key), key);
+    assert.ok(summary.includes(key), key);
+  }
+  assert.equal(fs.existsSync(env.QUALITY_REPORT_PATH), false);
+});
+
+test('CLI without coverage preserves the compact summary and ignores absent optional outputs', (t) => {
+  const { run, env } = strictCli(t);
+  env.QUALITY_COVERAGE_MODE = 'none';
+  env.GITHUB_STEP_SUMMARY = env.QUALITY_SUMMARY_PATH;
+  delete env.QUALITY_SUMMARY_PATH;
+  delete env.QUALITY_SANITIZED_CHECK_SARIF;
+  delete env.QUALITY_SANITIZED_SMELLS_SARIF;
+  const cli = run();
+  assert.equal(cli.status, 0, cli.stderr);
+  const report = JSON.parse(fs.readFileSync(env.QUALITY_REPORT_PATH, 'utf8'));
+  const summary = fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.equal(summary, formatMarkdownSummary(report) + '\n');
+  assert.doesNotMatch(summary, /Coverage & Test Suite/);
+});
