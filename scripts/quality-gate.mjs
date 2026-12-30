@@ -1342,119 +1342,112 @@ function requiredChoiceEnv(name, allowed, errors) {
   return value;
 }
 
-function runCli() {
-  const envErrors = [];
-  const scope = requiredChoiceEnv('QUALITY_SCOPE', VALID_SCOPES, envErrors);
-  const enforcement = requiredChoiceEnv('QUALITY_ENFORCEMENT', VALID_ENFORCEMENTS, envErrors);
-  const qltyVersion = requiredChoiceEnv('QUALITY_QLTY_VERSION', null, envErrors);
-  const smellsEnabledRaw = requiredChoiceEnv('QUALITY_SMELLS_ENABLED', VALID_BOOLEANS, envErrors);
-  const metricsEnabledRaw = requiredChoiceEnv('QUALITY_METRICS_ENABLED', VALID_BOOLEANS, envErrors);
-  const coverageMode = requiredChoiceEnv('QUALITY_COVERAGE_MODE', VALID_COVERAGE_MODES, envErrors);
-
+function cliComplexityLimit(envErrors) {
   const maxCyclomaticRaw = String(process.env.QUALITY_MAX_CYCLOMATIC ?? '').trim();
   if (!maxCyclomaticRaw) {
     envErrors.push('Variável obrigatória ausente na execução do gate: `QUALITY_MAX_CYCLOMATIC` (`1..100` ou `off`).');
   } else if (maxCyclomaticRaw !== 'off' && (!/^[0-9]+$/.test(maxCyclomaticRaw) || Number(maxCyclomaticRaw) < 1 || Number(maxCyclomaticRaw) > 100)) {
     envErrors.push(`Valor inválido em \`QUALITY_MAX_CYCLOMATIC\`: \`${maxCyclomaticRaw}\`.`);
   }
+  return numEnv('QUALITY_MAX_CYCLOMATIC', null);
+}
 
-  const blockSmellsRaw = String(process.env.QUALITY_BLOCK_SMELLS ?? 'false').trim();
-  if (!VALID_BOOLEANS.has(blockSmellsRaw)) {
-    envErrors.push(`Valor inválido em \`QUALITY_BLOCK_SMELLS\`: \`${blockSmellsRaw}\`.`);
+function cliBoolean(name, fallback, errors) {
+  const value = String(process.env[name] ?? fallback).trim();
+  if (!VALID_BOOLEANS.has(value)) errors.push(`Valor inválido em \`${name}\`: \`${value}\`.`);
+  return value === 'true';
+}
+
+function cliMinimum(name, valid, errors) {
+  const raw = String(process.env[name] ?? '').trim();
+  if (raw && valid(raw)) return Number(raw);
+  errors.push(`Variável obrigatória ausente ou inválida: \`${name}\` (\`${raw || 'vazio'}\`).`);
+  return null;
+}
+
+function cliCoverageLimits(mode, errors) {
+  if (mode !== 'required') return { minCoverageTotal: null, minCoverageDiff: null, minTests: null };
+  const percent = value => PERCENT_RE.test(value);
+  const positiveInteger = value => /^[0-9]+$/.test(value) && Number(value) >= 1;
+  return {
+    minCoverageTotal: cliMinimum('QUALITY_MIN_COVERAGE_TOTAL', percent, errors),
+    minCoverageDiff: cliMinimum('QUALITY_MIN_COVERAGE_DIFF', percent, errors),
+    minTests: cliMinimum('QUALITY_MIN_TESTS', positiveInteger, errors),
+  };
+}
+
+function cliSettings(errors) {
+  const settings = {
+    scope: requiredChoiceEnv('QUALITY_SCOPE', VALID_SCOPES, errors),
+    enforcement: requiredChoiceEnv('QUALITY_ENFORCEMENT', VALID_ENFORCEMENTS, errors),
+    qltyVersion: requiredChoiceEnv('QUALITY_QLTY_VERSION', null, errors),
+    smellsEnabled: requiredChoiceEnv('QUALITY_SMELLS_ENABLED', VALID_BOOLEANS, errors) === 'true',
+    metricsEnabled: requiredChoiceEnv('QUALITY_METRICS_ENABLED', VALID_BOOLEANS, errors) === 'true',
+    coverageMode: requiredChoiceEnv('QUALITY_COVERAGE_MODE', VALID_COVERAGE_MODES, errors),
+    maxCyclomatic: cliComplexityLimit(errors),
+    blockSmells: cliBoolean('QUALITY_BLOCK_SMELLS', 'false', errors),
+    allowSkippedTests: cliBoolean('QUALITY_ALLOW_SKIPPED_TESTS', 'true', errors),
+    diffFailOnEmpty: cliBoolean('QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY', 'false', errors),
+  };
+  return { ...settings, ...cliCoverageLimits(settings.coverageMode, errors) };
+}
+
+function reportCliErrors(envErrors) {
+  const justification =
+    'A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas.';
+  console.error(`::error title=Esteira precisa ser corrigida::${justification}`);
+  for (const err of envErrors) {
+    console.error(`::error title=Variável obrigatória ausente ou inválida::${err}`);
   }
-
-  const allowSkippedRaw = String(process.env.QUALITY_ALLOW_SKIPPED_TESTS ?? 'true').trim();
-  if (!VALID_BOOLEANS.has(allowSkippedRaw)) {
-    envErrors.push(`Valor inválido em \`QUALITY_ALLOW_SKIPPED_TESTS\`: \`${allowSkippedRaw}\`.`);
+  const summaryPath = process.env.QUALITY_SUMMARY_PATH || process.env.GITHUB_STEP_SUMMARY;
+  if (summaryPath) {
+    fs.appendFileSync(
+      summaryPath,
+      `${formatConfigErrorSummary({ valid: false, justification, problems: envErrors })}\n`,
+      'utf8',
+    );
   }
+  process.exitCode = 1;
+}
 
-  const diffFailOnEmptyRaw = String(process.env.QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY ?? 'false').trim();
-  if (!VALID_BOOLEANS.has(diffFailOnEmptyRaw)) {
-    envErrors.push(`Valor inválido em \`QUALITY_COVERAGE_DIFF_FAIL_ON_EMPTY\`: \`${diffFailOnEmptyRaw}\`.`);
-  }
-
-  let minCoverageTotal = null;
-  let minCoverageDiff = null;
-  let minTests = null;
-  if (coverageMode === 'required') {
-    const rawTotal = String(process.env.QUALITY_MIN_COVERAGE_TOTAL ?? '').trim();
-    const rawDiff = String(process.env.QUALITY_MIN_COVERAGE_DIFF ?? '').trim();
-    const rawTests = String(process.env.QUALITY_MIN_TESTS ?? '').trim();
-    if (!rawTotal || !PERCENT_RE.test(rawTotal)) {
-      envErrors.push(`Variável obrigatória ausente ou inválida: \`QUALITY_MIN_COVERAGE_TOTAL\` (\`${rawTotal || 'vazio'}\`).`);
-    } else {
-      minCoverageTotal = Number(rawTotal);
-    }
-    if (!rawDiff || !PERCENT_RE.test(rawDiff)) {
-      envErrors.push(`Variável obrigatória ausente ou inválida: \`QUALITY_MIN_COVERAGE_DIFF\` (\`${rawDiff || 'vazio'}\`).`);
-    } else {
-      minCoverageDiff = Number(rawDiff);
-    }
-    if (!rawTests || !/^[0-9]+$/.test(rawTests) || Number(rawTests) < 1) {
-      envErrors.push(`Variável obrigatória ausente ou inválida: \`QUALITY_MIN_TESTS\` (\`${rawTests || 'vazio'}\`).`);
-    } else {
-      minTests = Number(rawTests);
-    }
-  }
-
-  if (envErrors.length > 0) {
-    const justification =
-      'A esteira precisa ser corrigida: variáveis de ambiente obrigatórias do Qlty estão ausentes ou inválidas.';
-    console.error(`::error title=Esteira precisa ser corrigida::${justification}`);
-    for (const err of envErrors) {
-      console.error(`::error title=Variável obrigatória ausente ou inválida::${err}`);
-    }
-    const summaryPath = process.env.QUALITY_SUMMARY_PATH || process.env.GITHUB_STEP_SUMMARY;
-    if (summaryPath) {
-      fs.appendFileSync(
-        summaryPath,
-        `${formatConfigErrorSummary({ valid: false, justification, problems: envErrors })}\n`,
-        'utf8',
-      );
-    }
-    process.exitCode = 1;
-    return;
-  }
-
+function cliInputs(coverageMode) {
   const workspaceRoot = process.env.QUALITY_WORKSPACE_ROOT || process.env.GITHUB_WORKSPACE || '';
   const discovered = coverageMode === 'required'
     ? discoverTestReports(process.env.QUALITY_TEST_REPORTS_DIR || '', workspaceRoot)
-    : { coverageReports: [], junitReports: [], coverageFiles: [], junitFiles: [] };
-
-  const checkSarifRaw = readOptionalFile(process.env.QUALITY_CHECK_SARIF);
-  const smellsSarifRaw = readOptionalFile(process.env.QUALITY_SMELLS_SARIF);
-  const diffRaw = readOptionalFile(process.env.QUALITY_DIFF_FILE);
-
-  const report = evaluateQualityGate({
-    scope,
-    enforcement,
-    qltyVersion,
-    baseRef: process.env.QUALITY_BASE_REF || null,
-    advisoryPlugins: (process.env.QUALITY_ADVISORY_PLUGINS || '').split(','),
-    blockSmells: blockSmellsRaw === 'true',
-    maxCyclomatic: numEnv('QUALITY_MAX_CYCLOMATIC', null),
-    coverageMode,
-    minCoverageTotal,
-    minCoverageDiff,
-    minTests,
-    allowSkippedTests: allowSkippedRaw === 'true',
-    diffFailOnEmpty: diffFailOnEmptyRaw === 'true',
+    : { coverageReports: [], junitReports: [] };
+  return {
     workspaceRoot,
     coverageReports: discovered.coverageReports,
     junitReports: discovered.junitReports,
     invalidReports: discovered.invalidReports,
-    diffRaw,
+    baseRef: process.env.QUALITY_BASE_REF || null,
+    advisoryPlugins: (process.env.QUALITY_ADVISORY_PLUGINS || '').split(','),
     configValidateExit: intEnv('QUALITY_CONFIG_VALIDATE_EXIT', 0),
     checkExit: intEnv('QUALITY_CHECK_EXIT'),
-    checkSarifRaw,
-    smellsEnabled: smellsEnabledRaw === 'true',
+    checkSarifRaw: readOptionalFile(process.env.QUALITY_CHECK_SARIF),
     smellsExit: intEnv('QUALITY_SMELLS_EXIT'),
-    smellsSarifRaw,
-    metricsEnabled: metricsEnabledRaw === 'true',
+    smellsSarifRaw: readOptionalFile(process.env.QUALITY_SMELLS_SARIF),
+    diffRaw: readOptionalFile(process.env.QUALITY_DIFF_FILE),
     metricsExit: intEnv('QUALITY_METRICS_EXIT', 0),
     metricsRaw: readOptionalFile(process.env.QUALITY_METRICS_FILE),
-  });
+  };
+}
 
+function writeCleanSarif(filename, raw) {
+  if (!filename || !raw) return;
+  const clean = sanitizeSarif(raw);
+  if (!clean) return;
+  fs.mkdirSync(path.dirname(filename), { recursive: true });
+  fs.writeFileSync(filename, clean, 'utf8');
+}
+
+function runCli() {
+  const errors = [];
+  const settings = cliSettings(errors);
+  if (errors.length) return reportCliErrors(errors);
+
+  const inputs = cliInputs(settings.coverageMode);
+  const report = evaluateQualityGate({ ...settings, ...inputs });
   const markdown = formatMarkdownSummary(report);
   const summaryPath = process.env.QUALITY_SUMMARY_PATH || process.env.GITHUB_STEP_SUMMARY;
   if (summaryPath) {
@@ -1467,23 +1460,8 @@ function runCli() {
     fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   }
 
-  const sanitizedCheckPath = process.env.QUALITY_SANITIZED_CHECK_SARIF;
-  if (sanitizedCheckPath && checkSarifRaw) {
-    const clean = sanitizeSarif(checkSarifRaw);
-    if (clean) {
-      fs.mkdirSync(path.dirname(sanitizedCheckPath), { recursive: true });
-      fs.writeFileSync(sanitizedCheckPath, clean, 'utf8');
-    }
-  }
-
-  const sanitizedSmellsPath = process.env.QUALITY_SANITIZED_SMELLS_SARIF;
-  if (sanitizedSmellsPath && smellsSarifRaw) {
-    const clean = sanitizeSarif(smellsSarifRaw);
-    if (clean) {
-      fs.mkdirSync(path.dirname(sanitizedSmellsPath), { recursive: true });
-      fs.writeFileSync(sanitizedSmellsPath, clean, 'utf8');
-    }
-  }
+  writeCleanSarif(process.env.QUALITY_SANITIZED_CHECK_SARIF, inputs.checkSarifRaw);
+  writeCleanSarif(process.env.QUALITY_SANITIZED_SMELLS_SARIF, inputs.smellsSarifRaw);
 
   console.log(
     `Qlty Gate: ${report.outcome} (scope=${report.scope}, enforcement=${report.enforcement}, blocking=${report.counts.blocking}, advisory=${report.counts.advisory}, errors=${report.systemErrors.length})`,
