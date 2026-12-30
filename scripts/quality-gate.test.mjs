@@ -6,6 +6,8 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  COVERAGE_REQUIRED_VARS,
+  REQUIRED_PROJECT_VARS,
   computeCoverageMetrics,
   detectAndParseCoverage,
   discoverTestReports,
@@ -672,6 +674,47 @@ test('validateProjectVariables resolves valid project variables and applies opti
   });
 });
 
+const exampleVariables = Object.fromEntries(
+  [...REQUIRED_PROJECT_VARS, ...COVERAGE_REQUIRED_VARS].map(({ name, example }) => [name, example]),
+);
+
+test('all invalid project settings are reported together, without returning partial limits', () => {
+  const keys = [
+    ...Object.keys(exampleVariables), 'QLTY_BLOCK_SMELLS', 'QLTY_ALLOW_SKIPPED_TESTS',
+    'QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY', 'QLTY_ARTIFACT_RETENTION_DAYS', 'QLTY_ADVISORY_PLUGINS',
+  ].filter(name => name !== 'QLTY_COVERAGE_MODE');
+  const invalid = Object.fromEntries(keys.map(name => [name, '??']));
+  const report = validateProjectVariables(
+    { ...exampleVariables, ...invalid },
+    { scopeOverride: 'unknown', enforcementOverride: 'unknown' },
+  );
+  assert.equal(report.valid, false);
+  assert.equal(report.config, null);
+  assert.deepEqual(report.problems.map(problem => problem.split('`')[1]),
+    [...keys, 'scope_override', 'enforcement_override']);
+  assert.equal(validateProjectVariables({ QLTY_COVERAGE_MODE: 'required' }).problems.length, 10);
+  assert.equal(validateProjectVariables({ ...exampleVariables, QLTY_COVERAGE_MODE: '?' }).valid, false);
+});
+
+test('optional settings accept boundary values while an invalid mandatory value still rejects an override', () => {
+  const vars = {
+    ...exampleVariables, QLTY_MIN_COVERAGE_TOTAL: '0.00', QLTY_MIN_COVERAGE_DIFF: '100.00',
+    QLTY_BLOCK_SMELLS: ' true ', QLTY_ALLOW_SKIPPED_TESTS: 'false', QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY: 'true',
+    QLTY_ARTIFACT_RETENTION_DAYS: '90', QLTY_MAX_CYCLOMATIC: '1',
+  };
+  const { config } = validateProjectVariables(vars);
+  assert.equal(config.artifactRetentionDays, 90);
+  assert.equal(config.minCoverageTotal, 0);
+  assert.equal(config.minCoverageDiff, 100);
+  assert.equal(config.blockSmells, true);
+  assert.equal(config.allowSkippedTests, false);
+  assert.equal(config.diffFailOnEmpty, true);
+  assert.equal(config.maxCyclomatic, 1);
+  assert.equal(validateProjectVariables({ ...vars, QLTY_SCOPE: '' }, { scopeOverride: 'pr' }).valid, false);
+  assert.equal(validateProjectVariables({ ...vars, QLTY_ARTIFACT_RETENTION_DAYS: '91' }).valid, false);
+  assert.equal(validateProjectVariables({ ...vars, QLTY_MIN_TESTS: '0' }).valid, false);
+});
+
 test('discoverTestReports auto-detects mixed LCOV, JaCoCo, and JUnit files in a directory', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlty-reports-'));
   try {
@@ -911,4 +954,39 @@ test('rejects truncated JUnit cases and inconsistent totals without excluding ag
   assert.equal(parseJunitXml('<testsuite tests="100"><testcase/></testsuite>'), null);
   assert.equal(parseJunitXml('<testsuite tests="2" skipped="3"/>'), null);
   assert.equal(parseJunitXml('<testsuite tests="2"><testcase/><testcase/></testsuite>').passed, 2);
+});
+
+test('preserves every failing tool and all independent limits in one report', () => {
+  const report = measuredGate({
+    checkExit: 2, checkSarifRaw: undefined, smellsEnabled: true, smellsExit: 2, smellsSarifRaw: 'malformed',
+    metricsRaw: ['src/a.ts', metricHeader, 'run | 0 | 11 | 1 | 1 | 1'].join('\n'),
+    coverageReports: [parseLcov('SF:src/a.ts\nDA:1,0\nend_of_record\n')],
+    junitReports: [parseJunitXml('<testsuite tests="2" failures="1" skipped="1"/>')],
+    minTests: 2,
+  });
+  assert.equal(report.outcome, 'ERROR');
+  assert.equal(report.passed, false);
+  assert.deepEqual(report.checks, {
+    configValidate: 'pass', check: 'error', smells: 'error', metrics: 'ran', coverage: 'ran', tests: 'ran',
+  });
+  assert.equal(report.systemErrors.length, 4);
+  assert.deepEqual(report.gateViolations.map(({ category }) => category), [
+    'cyclomatic', 'coverage-total', 'coverage-diff', 'test-count', 'test-failures', 'test-skipped',
+  ]);
+  assert.equal(report.counts.blockingGateViolations, 6);
+});
+
+test('missing metrics, coverage and JUnit reports surface separately from disabled checks', () => {
+  const invalid = measuredGate({ metricsExit: undefined, coverageReports: [], junitReports: [] });
+  assert.equal(invalid.systemErrors.length, 3);
+  assert.equal(invalid.checks.metrics, 'error');
+  assert.equal(invalid.checks.coverage, 'error');
+  assert.equal(invalid.checks.tests, 'error');
+  const inactive = measuredGate({
+    enforcement: 'standard', coverageMode: 'none', metricsEnabled: false, maxCyclomatic: null,
+  });
+  assert.equal(inactive.outcome, 'PASS');
+  assert.equal(inactive.checks.metrics, 'skipped');
+  assert.equal(inactive.checks.coverage, 'skipped');
+  assert.equal(inactive.checks.tests, 'skipped');
 });
