@@ -876,7 +876,7 @@ test('strict floors are 90% total, 95% diff, cyclomatic 10 and zero skips, prese
   assert.equal(measuredGate({ diffRaw: undefined }).outcome, 'ERROR');
 });
 
-test('strict CLI reports a missing source and succeeds when both measured files are included', (t) => {
+function strictCli(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlty-strict-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const write = (name, text) => {
@@ -901,6 +901,11 @@ test('strict CLI reports a missing source and succeeds when both measured files 
   const run = () => spawnSync(process.execPath, [fileURLToPath(new URL('./quality-gate.mjs', import.meta.url))], { env, encoding: 'utf8' });
   write('tests.xml', '<testsuite tests="1" />');
   const coverage = files.map((file) => `SF:${dir}/${file}\nDA:1,1\nend_of_record\n`);
+  return { run, write, env, coverage, report: () => JSON.parse(fs.readFileSync(env.QUALITY_REPORT_PATH, 'utf8')) };
+}
+
+test('strict CLI reports a missing source and succeeds when both measured files are included', (t) => {
+  const { run, write, env, coverage } = strictCli(t);
   write('lcov.info', coverage[0]);
   assert.equal(run().status, 1);
   assert.match(fs.readFileSync(env.QUALITY_SUMMARY_PATH, 'utf8'), /src\/b\.ts/);
@@ -947,6 +952,55 @@ test('counts only added lines in a contextual diff and refuses truncated evidenc
   const rename = 'diff --git a/a.md b/b.md\nsimilarity index 100%\nrename from a.md\nrename to b.md';
   assert.equal(measuredGate({ diffRaw: rename }).outcome, 'PASS');
   assert.equal(measuredGate({ diffRaw: '--- a/src/a.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n' }).outcome, 'PASS');
+});
+
+test('a successful suite must not hide a second, truncated JUnit report in the CLI', (t) => {
+  const { run, write, coverage, env, report } = strictCli(t);
+  write('lcov.info', coverage.join(''));
+  write('other.xml', '<testsuite tests="2" failures="1"><testcase><failure/>');
+  assert.equal(run().status, 1);
+  assert.equal(report().outcome, 'ERROR');
+  assert.match(report().systemErrors.join(' '), /JUnit/);
+
+  env.QUALITY_ENFORCEMENT = 'standard';
+  assert.equal(run().status, 0);
+  env.QUALITY_ENFORCEMENT = 'strict';
+  write('other.xml', '<testsuite tests="2"><testcase/><testcase/></testsuite>');
+  assert.equal(run().status, 0);
+  assert.equal(report().testSuite.executed, 3);
+});
+
+test('strict discovery identifies incomplete coverage and test reports alongside valid ones', (t) => {
+  const { write, coverage, env } = strictCli(t);
+  write('lcov.info', coverage.join(''));
+  const batch = () => measuredGate({ enforcement: 'strict', scope: 'full', ...discoverTestReports(env.QUALITY_TEST_REPORTS_DIR) });
+  for (const [name, body, format] of [
+    ['1-TEST-Module.xml', '', 'JUnit'],
+    ['2-report.xml', '<report name="core">', 'JaCoCo'],
+    ['3-part.info', 'TN:\n', 'LCOV'],
+    ['4-part.info', coverage[0] + 'SF', 'LCOV'],
+    ['5-part.info', coverage[0] + 'TN:pending\n', 'LCOV'],
+    ['junit.xml', '<testsuite tests="2"><testcase/></testsuite>', 'JUnit'],
+    ['module.lcov', 'SF:src/a.ts\nDA:1,1\n', 'LCOV'],
+    ['part.info', 'SF:src/a.ts\nDA:1,1\n' + coverage[1], 'LCOV'],
+    ['part.info', 'SF:src/a.ts\nDA:2,\nend_of_record\n', 'LCOV'],
+    ['lcov-part.info', '', 'LCOV'],
+    ['jacoco.xml', '<report><package name="x"><sourcefile name="Y.java"><line nr="1" ci="1"/></sourcefile></package>', 'JaCoCo'],
+    ['coverage.xml', '<coverage><class filename="a.py"><line number="1" hits="1"/></class>', 'Cobertura'],
+  ]) {
+    const file = write(name, body);
+    const report = batch();
+    assert.equal(report.outcome, 'ERROR', name);
+    assert.ok(report.systemErrors.some(error => error.includes(format)), name);
+    fs.unlinkSync(file);
+  }
+  write('metadata.xml', '<meta><!-- <testsuite> --><other/></meta>');
+  write('build.info', 'version=1');
+  write('suite.xml', '<testsuite tests="1"><testcase><system-out><![CDATA[<report>]]></system-out></testcase></testsuite>');
+  write('part.lcov', 'TN:\r\nSF:src/a.ts\r\nDA:1,1,checksum\r\nend_of_record\r\n');
+  write('jacoco.xml', '<?xml version="1.0"?><report><package name="x"><sourcefile name="Y.java"><line nr="1" ci="1"/></sourcefile></package></report>');
+  write('coverage.xml', '<coverage><class filename="a.py"><line number="1" hits="1"/></class></coverage>');
+  assert.equal(batch().outcome, 'PASS');
 });
 
 test('rejects truncated JUnit cases and inconsistent totals without excluding aggregate-only reports', () => {
