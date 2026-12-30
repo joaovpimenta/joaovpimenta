@@ -785,7 +785,7 @@ test('coverage is compared before rounding and the summary explains a blocked em
   assert.equal(report.outcome, 'FAIL');
   assert.match(formatMarkdownSummary(report), /Total line coverage .*FAIL/);
   const close = measuredGate({
-    coverageReports: coveredLines(19000, 20001), diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1,20001 @@\n',
+    coverageReports: coveredLines(19000, 20001), diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1,20001 @@\n' + '+line\n'.repeat(20001),
   });
   assert.equal(close.outcome, 'FAIL');
   assert.match(formatMarkdownSummary(close), /New-code .*FAIL/);
@@ -816,7 +816,7 @@ test('strict rejects a partial diff report, preserving exclusions and the standa
 test('strict floors are 90% total, 95% diff, cyclomatic 10 and zero skips, preserving stricter limits', () => {
   const thresholds = {
     minCoverageTotal: 70, minCoverageDiff: 90, maxCyclomatic: 15,
-    diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1,20 @@\n', coverageReports: coveredLines(19, 20),
+    diffRaw: '+++ b/src/a.ts\n@@ -0,0 +1,20 @@\n' + '+line\n'.repeat(20), coverageReports: coveredLines(19, 20),
   };
   const boundary = measuredGate(thresholds);
   assert.equal(boundary.passed, true);
@@ -879,4 +879,36 @@ test('zero instrumented lines is a tool error, and failures remain independent o
   assert.match(report.systemErrors.join(' '), /0 linhas instrumentadas/);
   assert.equal(report.testSuite.executed, 1);
   assert.ok(report.gateViolations.some((v) => v.category === 'test-failures'));
+});
+
+test('strict preflight requires metrics when the coverage policy is active, including overrides', () => {
+  const config = { QLTY_SCOPE: 'pr', QLTY_ENFORCEMENT: 'standard', QLTY_VERSION: '0.672.0',
+    QLTY_POLICY_REF: 'qlty-v0.3.0', QLTY_ENABLE_SMELLS: 'true', QLTY_ENABLE_METRICS: 'false',
+    QLTY_MAX_CYCLOMATIC: 'off', QLTY_COVERAGE_MODE: 'required', QLTY_MIN_COVERAGE_TOTAL: '90',
+    QLTY_MIN_COVERAGE_DIFF: '90', QLTY_MIN_TESTS: '1' };
+  assert.equal(validateProjectVariables(config).valid, true);
+  assert.equal(validateProjectVariables({ ...config, QLTY_MAX_CYCLOMATIC: '101' }).valid, false);
+  const override = validateProjectVariables(config, { enforcementOverride: 'strict' });
+  assert.equal(override.valid, false);
+  assert.match(override.problems.join(' '), /QLTY_ENABLE_METRICS/);
+  assert.equal(validateProjectVariables({ ...config, QLTY_ENFORCEMENT: 'strict', QLTY_COVERAGE_MODE: 'none' }).valid, true);
+});
+
+test('counts only added lines in a contextual diff and refuses truncated evidence', () => {
+  const diffRaw = '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n first\n-old\n+new\n+++ counter\n last';
+  const changed = parseUnifiedDiffAddedLines(diffRaw);
+  assert.deepEqual([...changed.get('src/a.ts')], [2, 3]);
+  for (const broken of ['error generating diff', '+++ b/src/a.ts\n@@ -0,0 +1,2 @@\n+first\n', '+++ b/a\n@@ invalid']) {
+    assert.equal(measuredGate({ diffRaw: broken }).outcome, 'ERROR');
+  }
+  const rename = 'diff --git a/a.md b/b.md\nsimilarity index 100%\nrename from a.md\nrename to b.md';
+  assert.equal(measuredGate({ diffRaw: rename }).outcome, 'PASS');
+  assert.equal(measuredGate({ diffRaw: '--- a/src/a.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n' }).outcome, 'PASS');
+});
+
+test('rejects truncated JUnit cases and inconsistent totals without excluding aggregate-only reports', () => {
+  assert.equal(parseJunitXml('<testsuite tests="1"><testcase></testsuite>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="100"><testcase/></testsuite>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="2" skipped="3"/>'), null);
+  assert.equal(parseJunitXml('<testsuite tests="2"><testcase/><testcase/></testsuite>').passed, 2);
 });

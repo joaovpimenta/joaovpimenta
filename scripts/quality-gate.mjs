@@ -417,42 +417,61 @@ export function mergeCoverageMaps(parsedReports) {
   };
 }
 
-export function parseUnifiedDiffAddedLines(diffText, workspaceRoot = '') {
-  const text = stripBomAndDecode(diffText || '');
-  const addedByFile = new Map();
-  let currentFile = null;
+function diffLineKind(line = '') {
+  if (line.startsWith('\\ ')) return null; // "No newline at end of file"
+  if (!['+', '-', ' '].includes(line[0])) throw new Error('Incomplete diff hunk.');
+  return line[0];
+}
 
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith('+++ ')) {
-      const target = line.slice(4).trim();
-      if (target === '/dev/null') {
-        currentFile = null;
-      } else {
-        const cleaned = target.replace(/^b\//, '');
-        currentFile = normalizeRepoPath(cleaned, workspaceRoot);
-        if (currentFile && !addedByFile.has(currentFile)) {
-          addedByFile.set(currentFile, new Set());
-        }
-      }
-      continue;
-    }
-
-    if (currentFile && line.startsWith('@@ ')) {
-      const hunkMatch = line.match(/\+(\d+)(?:,(\d+))?/);
-      if (hunkMatch) {
-        const start = Number.parseInt(hunkMatch[1], 10);
-        const count = hunkMatch[2] === undefined ? 1 : Number.parseInt(hunkMatch[2], 10);
-        if (Number.isInteger(start) && Number.isInteger(count) && count > 0) {
-          const lineSet = addedByFile.get(currentFile);
-          for (let nr = start; nr < start + count; nr++) {
-            lineSet.add(nr);
-          }
-        }
-      }
+function readHunk(lines, index, added) {
+  const header = lines[index].match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+  if (!header) throw new Error('Invalid diff hunk header.');
+  const [, oldLength = 1, start, newLength = 1] = header;
+  let oldCount = Number(oldLength);
+  let lineNumber = Number(start);
+  let newCount = Number(newLength);
+  while (oldCount > 0 || newCount > 0) {
+    const kind = diffLineKind(lines[++index]);
+    if (!kind) continue;
+    if (kind === '+') added.add(lineNumber);
+    if (kind !== '+') oldCount--;
+    if (kind !== '-') {
+      newCount--;
+      lineNumber++;
     }
   }
+  if (oldCount || newCount) throw new Error('Inconsistent diff hunk counts.');
+  return index;
+}
 
-  return addedByFile;
+function diffTarget(line, workspaceRoot) {
+  const target = line.slice(4).trim();
+  return target === '/dev/null' ? null : normalizeRepoPath(target.replace(/^b\//, ''), workspaceRoot);
+}
+
+export function parseUnifiedDiffAddedLines(diffText, workspaceRoot = '') {
+  const text = stripBomAndDecode(diffText);
+  const lines = text.split(/\r?\n/);
+  const files = new Map();
+  let currentFile;
+  let sawHunk = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('+++ ')) {
+      currentFile = diffTarget(line, workspaceRoot);
+      if (!files.has(currentFile)) files.set(currentFile, new Set());
+    } else if (line.startsWith('@@')) {
+      if (currentFile === undefined) throw new Error('Missing diff file header.');
+      i = readHunk(lines, i, files.get(currentFile));
+      sawHunk = true;
+    }
+  }
+  files.delete(null); // Deleted files have no lines on the new side.
+  // Renames, mode changes, empty files and binary files may have no hunks.
+  if (text.trim() && !sawHunk && !/^(?:rename to |copy to |new (?:file )?mode |deleted file mode |Binary files |GIT binary patch)/m.test(text)) {
+    throw new Error('Unrecognized diff format.');
+  }
+  return files;
 }
 
 function findCoverageForDiffFile(diffFile, coverageFilesMap) {
@@ -539,17 +558,21 @@ function junitCounter(suite, key) {
   return count < 0 ? NaN : Math.max(suite[key], count);
 }
 
+function validSuiteCount(suite, total) {
+  return Number.isSafeInteger(total) && total >= 0 && !suite.openCase
+    && (!suite.total || suite.total === total);
+}
+
 // <testsuite> can contain both direct test cases and child suites. The parent's
 // counters include those descendants. Use its total only for summary-only XML.
 function finishSuite(parent, suite) {
-  const { tests = 0 } = suite.attrs;
-  const total = suite.total || Number(tests);
-  if (!Number.isSafeInteger(total) || total < 0) return false;
+  const total = Number(suite.attrs.tests ?? suite.total);
+  if (!validSuiteCount(suite, total)) return false;
   parent.suites += suite.suites || 1;
   parent.total += total;
   for (const key of ['failures', 'errors', 'skipped']) {
     const result = junitCounter(suite, key);
-    if (!Number.isSafeInteger(result)) return false;
+    if (!Number.isSafeInteger(result) || result > total) return false;
     parent[key] += result;
   }
   return true;
@@ -557,11 +580,15 @@ function finishSuite(parent, suite) {
 
 function applyJunitTag(stack, [, closing, tag, attrs, selfClosing]) {
   const current = stack.at(-1);
-  if (tag === 'testsuite' || tag === 'testsuites') {
+  if (tag.startsWith('testsuite')) {
     if (!closing) stack.push({ ...emptySuite(parseXmlAttrs(attrs)), tag });
     if (!closing && !selfClosing) return true;
     const suite = stack.pop();
     return suite.tag === tag && finishSuite(stack.at(-1), suite);
+  }
+  if (tag === 'testcase') {
+    if (Boolean(current.openCase) !== Boolean(closing)) return false;
+    current.openCase = !closing && !selfClosing;
   }
   if (!closing) {
     const key = { testcase: 'total', failure: 'failures', error: 'errors', skipped: 'skipped' }[tag];
@@ -702,10 +729,24 @@ function missingCoverage(input, metrics, diff, merged) {
   return paths.filter((file) => diff.get(file)?.size && !findCoverageForDiffFile(file, merged.files)?.size);
 }
 
+function readCoverageDiff(input, systemErrors) {
+  if (input.scope === 'full') return null;
+  if (input.enforcement === 'strict' && !stripBomAndDecode(input.diffRaw).trim()) {
+    systemErrors.push('Diff do PR ausente. Não foi possível validar a cobertura de código novo.');
+    return null;
+  }
+  try {
+    return parseUnifiedDiffAddedLines(input.diffRaw, input.workspaceRoot);
+  } catch (error) {
+    systemErrors.push(error.message);
+    return null;
+  }
+}
+
 function checkCoverage(input, metrics, limits, systemErrors, violations) {
   const { minCoverageTotal: total, minCoverageDiff: diff } = limits;
   const merged = mergeCoverageMaps(input.coverageReports);
-  const changed = parseUnifiedDiffAddedLines(input.diffRaw, input.workspaceRoot);
+  const changed = readCoverageDiff(input, systemErrors);
   const result = computeCoverageMetrics(merged, changed);
   result.thresholds = { total, diff };
   const blocking = input.enforcement !== 'report-only';
@@ -718,8 +759,7 @@ function checkCoverage(input, metrics, limits, systemErrors, violations) {
     });
   }
   if (input.scope === 'full' || diff === null) return result;
-  if (input.enforcement === 'strict' && !stripBomAndDecode(input.diffRaw).trim()) {
-    systemErrors.push('Diff do PR ausente. Não foi possível validar a cobertura de código novo.');
+  if (!changed) {
     result.diffUnavailable = true;
     return result;
   }
@@ -1113,6 +1153,24 @@ export const COVERAGE_REQUIRED_VARS = [
   { name: 'QLTY_MIN_TESTS', accepted: 'Inteiro `>= 1`', example: '1' },
 ];
 
+function validateCyclomatic(read, enableMetrics, problems) {
+  const maxCyclomaticRaw = read('QLTY_MAX_CYCLOMATIC');
+  let maxCyclomatic = null;
+  if (!maxCyclomaticRaw) {
+    problems.push('Variável obrigatória ausente: `QLTY_MAX_CYCLOMATIC` (esperado: inteiro `1..100` ou `off`).');
+  } else if (maxCyclomaticRaw !== 'off') {
+    if (!/^[0-9]+$/.test(maxCyclomaticRaw) || Number(maxCyclomaticRaw) < 1 || Number(maxCyclomaticRaw) > 100) {
+      problems.push(`Valor inválido em \`QLTY_MAX_CYCLOMATIC\`: \`${maxCyclomaticRaw}\` (esperado: inteiro \`1..100\` ou \`off\`).`);
+    } else {
+      maxCyclomatic = Number(maxCyclomaticRaw);
+      if (enableMetrics === 'false') {
+        problems.push('Configuração inconsistente: `QLTY_MAX_CYCLOMATIC` ativo exige `QLTY_ENABLE_METRICS=true`.');
+      }
+    }
+  }
+  return maxCyclomatic;
+}
+
 export function validateProjectVariables(varsMap = {}, overrides = {}) {
   const read = (key) => String(varsMap[key] ?? '').trim();
   const problems = [];
@@ -1161,20 +1219,7 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
     problems.push(`Valor inválido em \`QLTY_ENABLE_METRICS\`: \`${enableMetrics}\` (esperado: \`true\` ou \`false\`).`);
   }
 
-  const maxCyclomaticRaw = read('QLTY_MAX_CYCLOMATIC');
-  let maxCyclomatic = null;
-  if (!maxCyclomaticRaw) {
-    problems.push('Variável obrigatória ausente: `QLTY_MAX_CYCLOMATIC` (esperado: inteiro `1..100` ou `off`).');
-  } else if (maxCyclomaticRaw !== 'off') {
-    if (!/^[0-9]+$/.test(maxCyclomaticRaw) || Number(maxCyclomaticRaw) < 1 || Number(maxCyclomaticRaw) > 100) {
-      problems.push(`Valor inválido em \`QLTY_MAX_CYCLOMATIC\`: \`${maxCyclomaticRaw}\` (esperado: inteiro \`1..100\` ou \`off\`).`);
-    } else {
-      maxCyclomatic = Number(maxCyclomaticRaw);
-      if (enableMetrics === 'false') {
-        problems.push('Configuração inconsistente: `QLTY_MAX_CYCLOMATIC` ativo exige `QLTY_ENABLE_METRICS=true`.');
-      }
-    }
-  }
+  const maxCyclomatic = validateCyclomatic(read, enableMetrics, problems);
 
   const coverageMode = read('QLTY_COVERAGE_MODE');
   if (!coverageMode) {
@@ -1263,6 +1308,10 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
     );
   }
 
+  const effectiveEnforcement = enforcementOverride || enforcement;
+  if (effectiveEnforcement === 'strict' && coverageMode === 'required' && enableMetrics === 'false') {
+    problems.push('QLTY_ENABLE_METRICS=true é necessário em modo strict com cobertura obrigatória.');
+  }
   const valid = problems.length === 0;
   return {
     valid,
@@ -1273,7 +1322,7 @@ export function validateProjectVariables(varsMap = {}, overrides = {}) {
     config: valid
       ? {
           scope: scopeOverride || scope,
-          enforcement: enforcementOverride || enforcement,
+          enforcement: effectiveEnforcement,
           qltyVersion,
           policyRef,
           enableSmells: enableSmells === 'true',
