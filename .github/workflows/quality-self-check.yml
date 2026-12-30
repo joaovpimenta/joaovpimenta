@@ -33,11 +33,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Use Node.js with built-in coverage thresholds
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
       - name: Run quality gate and governance unit tests
         shell: bash
         run: |
           set -euo pipefail
-          node --test scripts/quality-gate.test.mjs scripts/governance-policy.test.mjs
+          node --test --experimental-test-coverage \
+            --test-coverage-include='scripts/quality-gate.mjs' --test-coverage-lines=90 \
+            scripts/quality-gate.test.mjs scripts/governance-policy.test.mjs
 
       - name: Validate governance JSON schemas
         shell: bash
