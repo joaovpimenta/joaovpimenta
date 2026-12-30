@@ -10,6 +10,7 @@ import {
   detectRepoStack,
   evaluateGovernanceAutoMergeEligibility,
   isSensitivePath,
+  issueScanScope,
   reconcileAgentsMd,
   resolveRequiredStatusChecks,
   shouldGovernRepo,
@@ -228,4 +229,70 @@ test('buildMainBranchRulesetPayload and resolveRequiredStatusChecks produce solo
     checksRule.parameters.required_status_checks.map((c) => c.context),
     ['ci-gate', 'qlty-quality'],
   );
+});
+
+test('the incremental window and full history remain independent of open backfill', () => {
+  const opts = { lookbackMinutes: 60 };
+  assert.deepEqual(issueScanScope(opts, Date.parse('2026-12-29T15:05:00Z')), {
+    label: 'INCREMENTAL 60m', filters: { state: 'all', since: '2026-12-29T14:05:00.000Z' },
+  });
+  for (const backfillOpen of [true, false]) {
+    assert.deepEqual(issueScanScope({ ...opts, retrofitHistory: true, backfillOpen }), {
+      label: 'FULL HISTORY', filters: { state: 'all' },
+    });
+  }
+});
+
+test('backfill reconciles every open issue, keeps manual labels and leaves PRs for ingestion', async (t) => {
+  const repo = { full_name: 'demo/site', owner: { login: 'demo' }, permissions: { push: true }, size: 0 };
+  const taxonomy = JSON.parse(fs.readFileSync('governance/taxonomy.json', 'utf8'));
+  const labels = [...taxonomy.type, ...taxonomy.area, ...taxonomy.policyLabels].map(d => ({ ...d, name: d.label }));
+  const complete = { labels: ['type:task', 'area:frontend', 'maintainer'] };
+  const page1 = Array.from({ length: 99 }, (_, i) => ({ ...complete, number: i + 1, node_id: `i${i}` }));
+  page1.push({ number: 100, node_id: 'pr', pull_request: {} });
+  const old = { number: 101, node_id: 'old', labels: ['manual'], updated_at: '2000-01-01T00:00:00Z' };
+  const closed = { number: 102, node_id: 'closed', state: 'closed' };
+  const queries = [], writes = [], log = [];
+  const lookup = new Map([
+    ['/user/repos', [repo]], ['/repos/demo/site/labels', labels],
+    ['/repos/demo/.github', { private: true }],
+  ]);
+  t.mock.property(process, 'env', { GH_TOKEN: 'test-only', PROJECT_OWNER: 'demo', BACKFILL_OPEN: 'true', DRY_RUN: 'true' });
+  t.mock.method(console, 'log', line => log.push(line));
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const { pathname, searchParams } = new URL(input);
+    if (pathname === '/graphql' && JSON.parse(init.body).query.startsWith('query')) {
+      return Response.json({ data: { user: { projectV2: { id: 'demo' } }, node: { items: { nodes: [] } } } });
+    }
+    if (init.method && init.method !== 'GET') {
+      writes.push([init.method, pathname, JSON.parse(init.body)]);
+      return Response.json({});
+    }
+    if (pathname === '/repos/demo/site/issues') {
+      queries.push([searchParams.get('state'), searchParams.get('page'), searchParams.has('since')]);
+      const lastPage = searchParams.get('state') === 'open' ? [old] : [old, closed];
+      return Response.json(searchParams.get('page') === '1' ? page1 : lastPage);
+    }
+    assert.ok(lookup.has(pathname), pathname);
+    return Response.json(lookup.get(pathname));
+  });
+  await import('./governance-reconcile.mjs?dry-run');
+  await import('./development-hq-sync.mjs?dry-run');
+  const pages = [['open', '1', false], ['open', '2', false]];
+  assert.deepEqual(queries, [...pages, ...pages]);
+  assert.equal(log.filter(line => line === 'Scope: OPEN BACKFILL').length, 2);
+  assert.ok(log.includes('Issues scanned: 100'));
+  assert.ok(log.includes('Issues normalized: 1'));
+  assert.ok(log.includes('Would add: 101'));
+  assert.deepEqual(writes, []);
+
+  process.env.DRY_RUN = 'false';
+  await import('./governance-reconcile.mjs?apply');
+  assert.deepEqual(writes, [['PUT', '/repos/demo/site/issues/101/labels', { labels: ['manual', 'policy:needs-triage'] }]]);
+  old.labels = writes[0][2].labels;
+  log.length = 0;
+  await import('./governance-reconcile.mjs?repeat');
+  assert.equal(writes.length, 1);
+  assert.ok(log.includes('Issues normalized: 0'));
+  assert.ok(log.includes('Errors: 0'));
 });

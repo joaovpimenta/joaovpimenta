@@ -11,6 +11,7 @@ import {
   computeQualityVariablePlan,
   detectRepoStack,
   evaluateGovernanceAutoMergeEligibility,
+  issueScanScope,
   normalizeTopics,
   reconcileAgentsMd,
   resolveRequiredStatusChecks,
@@ -24,6 +25,8 @@ const projectOwner = env('PROJECT_OWNER', 'joaovpimenta');
 const lookbackMinutes = intEnv('LOOKBACK_MINUTES', 180, 30, 10080);
 const dryRun = boolEnv('DRY_RUN', false);
 const retrofitHistory = boolEnv('RETROFIT_HISTORY', false);
+const backfillOpen = boolEnv('BACKFILL_OPEN', false);
+const scope = issueScanScope({ retrofitHistory, backfillOpen, lookbackMinutes });
 const ignoreForks = boolEnv('GOVERNANCE_IGNORE_FORKS', true);
 const writeMode = choiceEnv('GOVERNANCE_WRITE_MODE', ['pr', 'direct'], 'pr');
 const autoMergeMode = choiceEnv('GOVERNANCE_AUTO_MERGE', ['off', 'safe-only', 'all'], 'safe-only');
@@ -103,7 +106,7 @@ try {
           }
         }
       }
-      await normalizeRecentIssues(repo);
+      await normalizeIssues(repo);
     } catch (error) {
       counters.errors++;
       safeError('Repository governance failed', error);
@@ -155,7 +158,7 @@ try {
   console.log(`Dependency links attempted: ${counters.dependencyLinksAttempted}`);
   console.log(`Errors: ${counters.errors}`);
   console.log(`Write mode: ${writeMode} (auto-merge: ${autoMergeMode})`);
-  console.log(`Scope: ${retrofitHistory ? 'FULL HISTORY' : `INCREMENTAL ${lookbackMinutes}m`}`);
+  console.log(`Scope: ${scope.label}`);
   console.log(`Mode: ${dryRun ? 'DRY RUN' : 'APPLY'}`);
 }
 
@@ -772,7 +775,7 @@ async function syncOwnerDefaults(owner) {
   if (changed) counters.ownerDefaultsSynced++;
 }
 
-async function normalizeRecentIssues(repo) {
+async function normalizeIssues(repo) {
   const items = await listIssues(repo.full_name);
   for (const issue of items) {
     if (issue.pull_request) continue;
@@ -804,17 +807,12 @@ async function listIssues(fullName) {
   const out = [];
   for (let page = 1; page <= 100; page++) {
     const params = new URLSearchParams({
-      state: 'all',
+      ...scope.filters,
       sort: 'updated',
       direction: 'desc',
       per_page: '100',
       page: String(page),
     });
-
-    if (!retrofitHistory) {
-      const since = new Date(Date.now() - lookbackMinutes * 60_000).toISOString();
-      params.set('since', since);
-    }
 
     const batch = await rest(`/repos/${fullName}/issues?${params.toString()}`);
     out.push(...batch);

@@ -26,6 +26,13 @@ const SENSITIVE_PATH_PATTERNS = [
   /\.(?:sh|bash|zsh|ps1|bat|cmd|mjs|cjs|js|jsx|ts|tsx|py|java|kt|kts)$/i,
 ];
 
+export function issueScanScope({ retrofitHistory, backfillOpen, lookbackMinutes }, now = Date.now()) {
+  if (retrofitHistory) return { label: 'FULL HISTORY', filters: { state: 'all' } };
+  if (backfillOpen) return { label: 'OPEN BACKFILL', filters: { state: 'open' } };
+  const since = new Date(now - lookbackMinutes * 60_000).toISOString();
+  return { label: `INCREMENTAL ${lookbackMinutes}m`, filters: { state: 'all', since } };
+}
+
 export function normalizeTopics(repo) {
   return new Set(
     (repo?.topics || [])
