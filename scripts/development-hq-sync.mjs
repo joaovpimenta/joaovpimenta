@@ -131,7 +131,7 @@ async function listRepoItems(repoFullName) {
   const repoPath = repoFullName.split('/').map(encodeURIComponent).join('/');
   const out = [];
 
-  for (let page = 1; page <= 100; page++) {
+  for (let page = 1; ; page++) {
     const params = new URLSearchParams({
       ...scope.filters,
       sort: 'updated',

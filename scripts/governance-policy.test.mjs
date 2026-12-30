@@ -250,8 +250,8 @@ test('backfill reconciles every open issue, keeps manual labels and leaves PRs f
   const complete = { labels: ['type:task', 'area:frontend', 'maintainer'] };
   const page1 = Array.from({ length: 99 }, (_, i) => ({ ...complete, number: i + 1, node_id: `i${i}` }));
   page1.push({ number: 100, node_id: 'pr', pull_request: {} });
-  const old = { number: 101, node_id: 'old', labels: ['manual'], updated_at: '2000-01-01T00:00:00Z' };
-  const closed = { number: 102, node_id: 'closed', state: 'closed' };
+  const old = { number: 10001, node_id: 'old', labels: ['manual'], updated_at: '2000-01-01T00:00:00Z' };
+  const closed = { number: 10002, node_id: 'closed', state: 'closed' };
   const queries = [], writes = [], log = [];
   const lookup = new Map([
     ['/user/repos', [repo]], ['/repos/demo/site/labels', labels],
@@ -270,25 +270,31 @@ test('backfill reconciles every open issue, keeps manual labels and leaves PRs f
     }
     if (pathname === '/repos/demo/site/issues') {
       queries.push([searchParams.get('state'), searchParams.get('page'), searchParams.has('since')]);
-      const lastPage = searchParams.get('state') === 'open' ? [old] : [old, closed];
-      return Response.json(searchParams.get('page') === '1' ? page1 : lastPage);
+      const page = Number(searchParams.get('page'));
+      if (page === 1) return Response.json(page1);
+      if (page <= 100) {
+        return Response.json(Array.from({ length: 100 }, (_, i) => ({
+          node_id: `pr-${page}-${i}`, number: (page - 1) * 100 + i + 1, pull_request: {},
+        })));
+      }
+      return Response.json(searchParams.get('state') === 'open' ? [old] : [old, closed]);
     }
     assert.ok(lookup.has(pathname), pathname);
     return Response.json(lookup.get(pathname));
   });
   await import('./governance-reconcile.mjs?dry-run');
   await import('./development-hq-sync.mjs?dry-run');
-  const pages = [['open', '1', false], ['open', '2', false]];
-  assert.deepEqual(queries, [...pages, ...pages]);
+  assert.equal(queries.length, 202);
+  queries.forEach((query, i) => assert.deepEqual(query, ['open', String(i % 101 + 1), false]));
   assert.equal(log.filter(line => line === 'Scope: OPEN BACKFILL').length, 2);
   assert.ok(log.includes('Issues scanned: 100'));
   assert.ok(log.includes('Issues normalized: 1'));
-  assert.ok(log.includes('Would add: 101'));
+  assert.ok(log.includes('Would add: 10001'));
   assert.deepEqual(writes, []);
 
   process.env.DRY_RUN = 'false';
   await import('./governance-reconcile.mjs?apply');
-  assert.deepEqual(writes, [['PUT', '/repos/demo/site/issues/101/labels', { labels: ['manual', 'policy:needs-triage'] }]]);
+  assert.deepEqual(writes, [['PUT', '/repos/demo/site/issues/10001/labels', { labels: ['manual', 'policy:needs-triage'] }]]);
   old.labels = writes[0][2].labels;
   log.length = 0;
   await import('./governance-reconcile.mjs?repeat');
