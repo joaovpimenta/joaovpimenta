@@ -101,6 +101,8 @@ All reusable workflows read `${{ vars.QLTY_* }}` directly from the **caller repo
 
 With this evaluator, `strict` plus `QLTY_COVERAGE_MODE=required` raises the minimum to **90% total line coverage, 95% on executable PR lines, one executed test and no skipped tests**. The cyclomatic ceiling is **10** per measured function. Stricter project limits still apply. Enable metrics and compare the effective limits in the job summary before making a check mandatory. The control plane tests its own evaluator with a 90% line floor on Node 22.
 
+A complete report from one module cannot certify another module's incomplete output. In this mode a recognizable but unreadable JUnit file, an unfinished LCOV record, an invalid LCOV line counter or a missing JaCoCo or Cobertura closing tag produces `ERROR`. The summary lists affected formats without including filenames or test output. This checks the submitted batch for signs of truncation. It cannot detect a missing file that was never submitted or validate an entire XML schema.
+
 The PR check compares changed files against all files with functions reported by `qlty metrics --functions --exclude-tests`. A missing source in the coverage report fails the check. This detects omitted files within that set. It cannot identify uninstrumented statements inside a file, or files that both tools omit. A missing PR diff is an error. A valid diff with no executable coverage lines shows `N/A` unless `QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY=true`.
 
 All modes compare unrounded percentages and count executed JUnit cases once, excluding skips. An unreadable metrics table is a tool error. A successful function-free run can produce an empty file.

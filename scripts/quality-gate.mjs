@@ -609,49 +609,87 @@ export function parseJunitXml(rawContent) {
   return { suites, total, failures, errors, skipped, passed: Math.max(0, total - failures - errors - skipped) };
 }
 
-export function discoverTestReports(rootDir, workspaceRoot = '') {
-  const coverageReports = [];
-  const junitReports = [];
-  const coverageFiles = [];
-  const junitFiles = [];
+// An interrupted producer can leave a plausible prefix alongside a valid
+// report from another module. Do not let the latter certify the entire batch.
+function completeLcov(text) {
+  const records = text.replace(/^[ \t]*#.*$/gm, '').trim().split(/^[ \t]*end_of_record[ \t]*\r?$/m);
+  const tail = records.pop();
+  return !tail && records.length > 0 && records.every(validSourceRecord);
+}
 
-  if (!rootDir || !fs.existsSync(rootDir)) {
-    return { coverageReports, junitReports, coverageFiles, junitFiles };
-  }
-
-  const stack = [rootDir];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    const entries = fs.readdirSync(current, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const lower = entry.name.toLowerCase();
-      if (!lower.endsWith('.info') && !lower.endsWith('.xml') && !lower.endsWith('.lcov')) {
-        continue;
-      }
-      const content = fs.readFileSync(fullPath);
-      const cov = detectAndParseCoverage(content, entry.name, workspaceRoot);
-      if (cov) {
-        coverageReports.push(cov);
-        coverageFiles.push(path.relative(rootDir, fullPath).replace(/\\/g, '/'));
-        continue;
-      }
-      if (lower.endsWith('.xml')) {
-        const junit = parseJunitXml(content);
-        if (junit) {
-          junitReports.push(junit);
-          junitFiles.push(path.relative(rootDir, fullPath).replace(/\\/g, '/'));
-        }
-      }
+function validSourceRecord(record) {
+  let source = false;
+  for (const raw of record.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('SF:')) {
+      if (source || !line.slice(3).trim()) return false;
+      source = true;
+    } else if (line.startsWith('DA:')) {
+      if (!source || !/^DA:[1-9]\d*,\d+(?:,.*)?$/.test(line)) return false;
     }
   }
+  return source;
+}
 
-  return { coverageReports, junitReports, coverageFiles, junitFiles };
+// The stack workflows prefix each artifact with its index. Ignore unrelated
+// metadata, including other XML and .info files copied from coverage folders.
+function expectedReport(name, text) {
+  const file = name.replace(/^\d+-/, '');
+  if (/\.lcov$|^lcov.*\.info$/i.test(file) || /^(?:SF|TN):/m.test(text)) return 'LCOV';
+  if (/<testsuites?\b/i.test(text) || /^(?:TEST-|.*junit).*\.xml$/i.test(file)) return 'JUnit';
+  if (/<(?:report|sourcefile)\b/i.test(text) || /(?:jacoco|kover).*\.xml$/i.test(file)) return 'JaCoCo';
+  if (/<coverage\b/i.test(text) || /^(?:coverage|cobertura).*\.xml$/i.test(file)) return 'Cobertura';
+  return null;
+}
+
+function readReport(name, content, workspaceRoot) {
+  const raw = stripBomAndDecode(content);
+  const xml = name.toLowerCase().endsWith('.xml');
+  const text = xml ? raw.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, '') : raw;
+  const coverage = detectAndParseCoverage(text, name, workspaceRoot);
+  if (!coverage) {
+    const junit = xml && parseJunitXml(text);
+    return junit ? { junit } : { invalid: expectedReport(name, text) };
+  }
+  const invalid = {
+    lcov: () => !completeLcov(text) && 'LCOV',
+    jacoco: () => !/<\/report\s*>/i.test(text) && 'JaCoCo',
+    cobertura: () => !/<\/coverage\s*>/i.test(text) && 'Cobertura',
+  };
+  return { coverage, invalid: invalid[coverage.format]() };
+}
+
+function* reportFiles(rootDir) {
+  const stack = [rootDir];
+  while (stack.length) {
+    const current = stack.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const file = path.join(current, entry.name);
+      if (entry.isDirectory()) stack.push(file);
+      if (entry.isFile() && /\.(?:info|lcov|xml)$/i.test(entry.name)) yield file;
+    }
+  }
+}
+
+export function discoverTestReports(rootDir, workspaceRoot = '') {
+  const reports = { coverageReports: [], junitReports: [], coverageFiles: [], junitFiles: [] };
+  if (!rootDir || !fs.existsSync(rootDir)) return reports;
+  const invalid = new Set();
+  for (const file of reportFiles(rootDir)) {
+    const name = path.relative(rootDir, file).replace(/\\/g, '/');
+    const { coverage, junit, invalid: format } = readReport(path.basename(file), fs.readFileSync(file), workspaceRoot);
+    if (format) invalid.add(format);
+    if (coverage) {
+      reports.coverageReports.push(coverage);
+      reports.coverageFiles.push(name);
+    }
+    if (junit) {
+      reports.junitReports.push(junit);
+      reports.junitFiles.push(name);
+    }
+  }
+  if (invalid.size) reports.invalidReports = [...invalid].sort();
+  return reports;
 }
 
 export function mergeJunitReports(reports) {
@@ -873,6 +911,9 @@ function checkTestSuite(input, limits, errors, violations) {
 function checkReports(input, limits, errors, violations) {
   const metrics = checkComplexity(input, limits.maxCyclomatic, errors, violations);
   if (input.coverageMode !== 'required') return { metrics, coverage: null, testSuite: null };
+  if (input.enforcement === 'strict' && input.invalidReports?.length) {
+    errors.push(`A esteira precisa ser corrigida: relatório incompleto ou inválido (${input.invalidReports.join(', ')}).`);
+  }
 
   let coverage = null;
   if (!input.coverageReports?.length) {
@@ -1451,6 +1492,7 @@ function runCli() {
     workspaceRoot,
     coverageReports: discovered.coverageReports,
     junitReports: discovered.junitReports,
+    invalidReports: discovered.invalidReports,
     diffRaw,
     configValidateExit: intEnv('QUALITY_CONFIG_VALIDATE_EXIT', 0),
     checkExit: intEnv('QUALITY_CHECK_EXIT'),
