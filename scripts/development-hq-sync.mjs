@@ -1,3 +1,5 @@
+import { issueScanScope } from './governance-policy.mjs';
+
 class SafeError extends Error {}
 
 const token = required('GH_TOKEN');
@@ -26,7 +28,7 @@ const counters = {
   filtered: 0,
   errors: 0
 };
-const since = new Date(Date.now() - lookbackMinutes * 60_000).toISOString();
+const scope = issueScanScope({ retrofitHistory, backfillOpen, lookbackMinutes });
 
 try {
   const project = await graphql(
@@ -95,7 +97,7 @@ try {
   console.log(`Added: ${counters.added}`);
   console.log(`Filtered: ${counters.filtered}`);
   console.log(`Errors: ${counters.errors}`);
-  console.log(`Scope: ${retrofitHistory ? 'FULL HISTORY' : backfillOpen ? 'OPEN BACKFILL' : `INCREMENTAL ${lookbackMinutes}m`}`);
+  console.log(`Scope: ${scope.label}`);
   console.log(`Mode: ${dryRun ? 'DRY RUN' : 'APPLY'}`);
 }
 
@@ -129,16 +131,14 @@ async function listRepoItems(repoFullName) {
   const repoPath = repoFullName.split('/').map(encodeURIComponent).join('/');
   const out = [];
 
-  for (let page = 1; page <= 100; page++) {
+  for (let page = 1; ; page++) {
     const params = new URLSearchParams({
-      state: retrofitHistory ? 'all' : backfillOpen ? 'open' : 'all',
+      ...scope.filters,
       sort: 'updated',
       direction: 'desc',
       per_page: '100',
       page: String(page)
     });
-
-    if (!retrofitHistory && !backfillOpen) params.set('since', since);
 
     const batch = await rest(`/repos/${repoPath}/issues?${params.toString()}`);
     out.push(...batch);

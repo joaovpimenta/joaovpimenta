@@ -6,7 +6,7 @@ Central synchronization and governance of GitHub issues and pull requests into p
 
 The workflow now has three coordinated stages:
 
-1. **Governance reconciliation** — labels, event callers, owner-level default templates, recent Issue normalization, and native dependency reconciliation.
+1. **Governance reconciliation** — labels, event callers, owner-level default templates, Issue normalization for the selected scope, and native dependency reconciliation.
 2. **Project ingestion** — repository-scoped addition of Issues/PRs to the central Project.
 3. **Project metadata reconciliation** — canonical fields, metadata mirroring, status migration, and canonical views.
 
@@ -15,10 +15,10 @@ See `docs/governance.md` for the full policy and ownership model.
 ## Modes
 
 - **Incremental**: scans items changed inside the overlap window.
-- **Open backfill**: scans all open Issues and PRs.
+- **Open backfill** (`backfill_open`) includes older open Issues in label and dependency reconciliation. Project ingestion also includes open PRs. Closed items stay outside this scan.
 - **Full historical retrofit**: scans all Issues and PRs, including closed items.
 
-Manual runs default to dry-run.
+Full history takes precedence if both options are enabled. Manual runs default to dry-run. Review the proposed label changes and dependency counts before applying a backfill.
 
 ## Schedule
 
