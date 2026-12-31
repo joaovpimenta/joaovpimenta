@@ -180,8 +180,10 @@ Alongside it, `.github/workflows/dependabot-auto-merge.yml` calls `joaovpimenta/
 Reconciliation rules:
 
 - If `AGENTS.md` does not exist, it is created from the canonical template.
-- If `AGENTS.md` contains `<!-- development-hq:start -->` and `<!-- development-hq:end -->`, **only** the bounded section is updated (all repository-specific content outside the markers is preserved untouched).
-- If a repository already has a custom `AGENTS.md` without the managed markers, it is **never overwritten** (recorded as a preserved conflict).
+- With `<!-- development-hq:start -->` followed by `<!-- development-hq:end -->`, the controller replaces the marked section. It also refreshes YAML frontmatter owned by `managed_by: development-hq-governance`. Repository instructions in the body outside the markers survive the update.
+- Without an ordered pair of markers, that same ownership declaration makes the **entire file** replaceable by the template. Other custom files are preserved and reported as conflicts.
+
+For repository-specific guidance, use the body after the end marker on the default branch. The reconciler rebuilds its synchronization branch from that branch, so edits made only on the synchronization branch can be lost.
 
 ## Event-driven enforcement & supply-chain pinning
 

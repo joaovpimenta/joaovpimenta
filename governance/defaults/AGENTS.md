@@ -12,19 +12,23 @@ reminder: "Revise as regras de qualidade, cobertura, complexidade e segurança d
 Antes de implementar ou abrir Pull Requests neste repositório, verifique sempre as regras locais de qualidade e CI (`.qlty/qlty.toml`, `.github/workflows/*` e variáveis `QLTY_*` do projeto):
 
 1. **Testes e Cobertura:**
-   - Padrão alvo global: **>= 90% de cobertura geral** e **>= 90% em código novo (diff)** (confira os limites efetivos nas variáveis `QLTY_MIN_COVERAGE_TOTAL` / `QLTY_MIN_COVERAGE_DIFF` deste repositório).
+   - Com cobertura obrigatória, os padrões são **90% de cobertura geral** e **90% nas linhas novas do diff**. Os valores efetivos vêm de `QLTY_MIN_COVERAGE_TOTAL` e `QLTY_MIN_COVERAGE_DIFF` do repositório que chama o workflow.
    - Toda correção de bug ou nova funcionalidade deve incluir testes automatizados executáveis pela suíte nativa da stack.
    - Nunca desabilite ou ignore testes para fazer o CI passar.
 2. **Complexidade e Manutenibilidade:**
    - Mantenha a complexidade ciclomática dentro do limite do projeto (`QLTY_MAX_CYCLOMATIC`, padrão `<= 10`) e evite aninhamento profundo, duplicação de código e funções monolíticas.
    - Quando o repositório usar Qlty CLI, valide localmente antes do push com `QLTY_TELEMETRY=off qlty check` (e `qlty smells` / `qlty metrics`).
 3. **Segurança e Supply-Chain:**
-   - **Zero segredos** no código, logs, fixtures ou histórico (Gitleaks bloqueia qualquer vazamento).
+   - **Zero segredos** no código, logs, fixtures ou histórico (Gitleaks sinaliza possíveis exposições).
    - Não reduza permissões/travas de segurança, não afrouxe regras de CI/workflows e não adicione serviços pagos ou telemetria.
    - GitHub Actions devem ser pinadas por SHA completo.
 4. **Issues e Pull Requests:**
    - Preencha `Type` (exatamente 1) e `Areas` (1 ou mais) conforme a taxonomia canônica (`type:*`, `area:*`).
    - Mantenha PRs focados, com resumo claro do impacto e dos testes executados.
+
+O perfil `shell-static` desativa por padrão a cobertura, as métricas e o limite ciclomático. Em `report-only`, os achados são informativos. Erros de configuração ou de execução ainda reprovam a verificação.
+
+**Alcance da mudança (blast radius)** — o impacto inclui os consumidores do trecho alterado e o comportamento que pode mudar para cada um. Por exemplo, uma regra compartilhada pode bloquear os PRs dos projetos que a usam. Reverter o código pode exigir uma etapa separada para recuperar dados ou artefatos já distribuídos.
 <!-- development-hq:end -->
 
 <!-- Instruções específicas deste repositório podem ser adicionadas abaixo desta linha sem serem sobrescritas pelo sync de governança. -->
