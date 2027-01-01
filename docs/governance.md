@@ -162,6 +162,12 @@ Applied opportunistically where the GitHub plan supports it (public repos; grace
   - requires a Pull Request (`required_approving_review_count: 0`, solo-owner friendly);
   - requires status checks (`QLTY_REQUIRED_CHECKS` variable if defined, otherwise `qlty-quality` when `.qlty/qlty.toml` is present).
 
+On the public controller, the managed ruleset requires the `gitleaks` status from GitHub Actions even with `QLTY_REQUIRED_CHECKS=none`. The [workflow](../.github/workflows/gitleaks.yml) from the default branch runs on `pull_request_target`, including documentation changes. It scans the proposed tree and incoming commits as Git objects without checking out PR files. A separate job reports success on the PR head for `main` only if both scans pass. A finding or scanner error blocks the merge. Pushes to `main` scan the same scopes. Manual runs scan the selected tree only.
+
+A PR that changes the workflow also runs the proposed scanner as a read-only test. The required status takes effect after the workflow lands on `main` and a successful ruleset sync in apply mode. The push sync is a dry run. If GitHub rejects the controller ruleset, the sync reports failure. Verify the required status and its GitHub Actions source in the active branch rules. Update or reopen older PRs to trigger the trusted scan.
+
+For rollback, remove the requirement through reconciliation before retiring the workflow. Other repositories keep their configured checks.
+
 ## Dependabot per stack (1 PR/week) & auto-merge
 
 The reconciler manages `.github/dependabot.yml` (marked with `# managed-by: development-hq-governance`, never overwriting unmanaged custom files) with:
@@ -180,8 +186,10 @@ Alongside it, `.github/workflows/dependabot-auto-merge.yml` calls `joaovpimenta/
 Reconciliation rules:
 
 - If `AGENTS.md` does not exist, it is created from the canonical template.
-- If `AGENTS.md` contains `<!-- development-hq:start -->` and `<!-- development-hq:end -->`, **only** the bounded section is updated (all repository-specific content outside the markers is preserved untouched).
-- If a repository already has a custom `AGENTS.md` without the managed markers, it is **never overwritten** (recorded as a preserved conflict).
+- With `<!-- development-hq:start -->` followed by `<!-- development-hq:end -->`, the controller replaces the marked section. It also refreshes YAML frontmatter owned by `managed_by: development-hq-governance`. Repository instructions in the body outside the markers survive the update.
+- Without an ordered pair of markers, that same ownership declaration makes the **entire file** replaceable by the template. Other custom files are preserved and reported as conflicts.
+
+For repository-specific guidance, use the body after the end marker on the default branch. The reconciler rebuilds its synchronization branch from that branch, so edits made only on the synchronization branch can be lost.
 
 ## Event-driven enforcement & supply-chain pinning
 

@@ -25,12 +25,12 @@ import {
   validateProjectVariables,
 } from './quality-gate.mjs';
 
-function sarif(results = []) {
+function sarif(results = [], driver = 'qlty') {
   return JSON.stringify({
     version: '2.1.0',
     runs: [
       {
-        tool: { driver: { name: 'qlty' } },
+        tool: { driver: { name: driver } },
         results,
       },
     ],
@@ -164,7 +164,7 @@ test('blocks maintainability smells when blockSmells or strict mode is enabled',
   assert.equal(strictReport.counts.blocking, 1);
 });
 
-test('treats configured advisory plugins as non-blocking while still blocking secrets', () => {
+test('keeps ordinary findings from configured advisory plugins non-blocking', () => {
   const report = evaluateQualityGate({
     scope: 'pr',
     enforcement: 'standard',
@@ -196,8 +196,30 @@ test('treats configured advisory plugins as non-blocking while still blocking se
   assert.equal(report.counts.blocking, 0);
 });
 
+for (const enforcement of ['report-only', 'standard', 'strict']) {
+  test(`Gitleaks blocks even as an advisory plugin in ${enforcement}`, () => {
+    const report = evaluateQualityGate({
+      enforcement,
+      advisoryPlugins: ['gitleaks'],
+      checkExit: 0,
+      checkSarifRaw: sarif([
+        finding({ ruleId: 'gitleaks:generic-api-key', level: 'note', message: 'private sample' }),
+        finding({ ruleId: 'actionlint:expression', level: 'note' }),
+      ]),
+    });
+
+    assert.equal(report.outcome, 'FAIL');
+    assert.equal(report.passed, false);
+    assert.equal(report.counts.secrets, 1);
+    assert.deepEqual(report.blockingFindings.map((f) => f.plugin), ['gitleaks']);
+    assert.equal(report.counts.advisory, 1);
+    assert.ok(!JSON.stringify(report).includes('private sample'));
+  });
+}
+
+const fakeToken = 'ghp_' + '0123456789ab'.repeat(3);
+
 test('blocks and redacts exposed secret findings in both JSON and Markdown summary', () => {
-  const fakeToken = 'ghp_1234567890abcdefghijklmnopQRSTUV';
   const report = evaluateQualityGate({
     scope: 'pr',
     enforcement: 'standard',
@@ -226,7 +248,7 @@ test('blocks and redacts exposed secret findings in both JSON and Markdown summa
   assert.match(md, /REDACTED/);
 });
 
-test('report-only mode reports findings without failing, but still fails closed on tool crashes', () => {
+test('report-only keeps ordinary findings advisory but fails closed on tool crashes', () => {
   const findingsReport = evaluateQualityGate({
     scope: 'full',
     enforcement: 'report-only',
@@ -553,7 +575,6 @@ test('parseSarif handles UTF-8 BOM and UTF-16LE buffers cleanly', () => {
 });
 
 test('sanitizeSarif scrubs secret values, snippets, and secret partialFingerprints', () => {
-  const fakeSecret = 'ghp_1234567890abcdefghijklmnopQRSTUV';
   const raw = JSON.stringify({
     version: '2.1.0',
     runs: [
@@ -563,13 +584,13 @@ test('sanitizeSarif scrubs secret values, snippets, and secret partialFingerprin
           {
             ruleId: 'gitleaks:github-pat',
             level: 'error',
-            message: { text: `Leaked token: ${fakeSecret}` },
+            message: { text: `Leaked token: ${fakeToken}` },
             partialFingerprints: { primary: 'abc123' },
             locations: [
               {
                 physicalLocation: {
                   artifactLocation: { uri: 'src/config.ts' },
-                  region: { startLine: 1, snippet: { text: `const t = "${fakeSecret}"` } },
+                  region: { startLine: 1, snippet: { text: `const t = "${fakeToken}"` } },
                 },
               },
             ],
@@ -582,7 +603,7 @@ test('sanitizeSarif scrubs secret values, snippets, and secret partialFingerprin
 
   const clean = sanitizeSarif(raw);
   assert.ok(clean);
-  assert.ok(!clean.includes(fakeSecret));
+  assert.ok(!clean.includes(fakeToken));
   const parsed = JSON.parse(clean);
   assert.equal(parsed.runs[0].results[0].partialFingerprints, undefined);
   assert.equal(parsed.runs[0].results[0].locations[0].physicalLocation.region.snippet, undefined);
@@ -689,6 +710,43 @@ test('discoverTestReports auto-detects mixed LCOV, JaCoCo, and JUnit files in a 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('CLI fails report-only for native Gitleaks SARIF and keeps the value out of outputs', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlty-gitleaks-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'input.sarif');
+  const summary = path.join(dir, 'summary.md');
+  const report = path.join(dir, 'gate.json');
+  const sanitized = path.join(dir, 'sanitized.sarif');
+  const result = finding({ ruleId: 'github-pat', level: 'note', message: fakeToken });
+  fs.writeFileSync(input, sarif([result], 'gitleaks'));
+
+  const script = fileURLToPath(new URL('./quality-gate.mjs', import.meta.url));
+  const res = spawnSync(process.execPath, [script], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      QUALITY_SCOPE: 'pr',
+      QUALITY_ENFORCEMENT: 'report-only',
+      QUALITY_QLTY_VERSION: '0.672.0',
+      QUALITY_ADVISORY_PLUGINS: 'gitleaks',
+      QUALITY_SMELLS_ENABLED: 'false',
+      QUALITY_METRICS_ENABLED: 'false',
+      QUALITY_MAX_CYCLOMATIC: 'off',
+      QUALITY_COVERAGE_MODE: 'none',
+      QUALITY_CHECK_EXIT: '1',
+      QUALITY_CHECK_SARIF: input,
+      QUALITY_SUMMARY_PATH: summary,
+      QUALITY_REPORT_PATH: report,
+      QUALITY_SANITIZED_CHECK_SARIF: sanitized,
+    },
+  });
+  assert.equal(res.status, 1);
+  assert.match(res.stdout, /Qlty Gate: FAIL/);
+  assert.equal(JSON.parse(fs.readFileSync(report, 'utf8')).counts.secrets, 1);
+  const outputs = [summary, report, sanitized].map((file) => fs.readFileSync(file, 'utf8'));
+  assert.ok([res.stdout, res.stderr, ...outputs].every((output) => !output.includes(fakeToken)));
 });
 
 test('CLI fails closed with pipeline fix justification when required QUALITY_* env vars are absent', () => {
