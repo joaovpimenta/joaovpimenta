@@ -63,7 +63,7 @@ All reusable workflows read `${{ vars.QLTY_* }}` directly from the **caller repo
 
 | Variable | Default | Accepted values |
 |---|---|---|
-| `QLTY_ADVISORY_PLUGINS` | _(empty)_ | Comma-separated plugin names kept advisory (e.g. `osv-scanner`) |
+| `QLTY_ADVISORY_PLUGINS` | _(empty)_ | Comma-separated plugins kept advisory for non-secret findings (e.g. `osv-scanner`) |
 | `QLTY_BLOCK_SMELLS` | `false` | `true` or `false` (promotes maintainability smells to blocking in `standard` mode) |
 | `QLTY_ALLOW_SKIPPED_TESTS` | `true` | `true` or `false` (`false` blocks skipped tests in JUnit XML) |
 | `QLTY_COVERAGE_DIFF_FAIL_ON_EMPTY` | `false` | `true` or `false` (`true` fails PRs with 0 executable diff lines) |
@@ -88,13 +88,14 @@ All reusable workflows read `${{ vars.QLTY_* }}` directly from the **caller repo
 
 ## Gate policy contract
 
-| Mode | Tool/Config Errors | Exposed Secrets | Blocking Analyzer `error` | Cyclomatic / Coverage / Min Tests | Maintainability Smells | `advisory_plugins` |
+| Mode | Tool/Config Errors | Exposed Secrets | Blocking Analyzer `error` | Cyclomatic / Coverage / Min Tests | Maintainability Smells | Other findings from `advisory_plugins` |
 |---|---|---|---|---|---|---|
-| `report-only` | **FAIL (closed)** | Advisory | Advisory | Advisory | Advisory | Advisory |
+| `report-only` | **FAIL (closed)** | **FAIL** | Advisory | Advisory | Advisory | Advisory |
 | `standard` | **FAIL (closed)** | **FAIL** | **FAIL** | **FAIL** | Advisory (unless `QLTY_BLOCK_SMELLS=true`) | Advisory |
 | `strict` | **FAIL (closed)** | **FAIL** | **FAIL** (and `warning`) | **FAIL** | **FAIL** | Advisory |
 
-- Secret findings are always redacted in Job Summaries, `gate-summary.json`, and uploaded SARIF artifacts.
+- A secret finding from Gitleaks or another supported analyzer fails the gate before any mode or plugin exception applies. The evaluator redacts the value in the job summary, `gate-summary.json` and sanitized SARIF.
+- The controller runs [Gitleaks directly](../.github/workflows/gitleaks.yml) on every PR. In a consuming repository, enable the scanner, use a `QLTY_POLICY_REF` containing this evaluator and require the resulting check on the target branch. Syncing the agent guide alone does not change CI. Repositories pinned to `qlty-v0.3.0` retain the previous behavior.
 - Old immutable tags (`qlty-v0.1.0`, `qlty-v0.2.0`) remain untouched so existing callers never break unexpectedly when `qlty-v0.3.0` is released.
 
 ## Upgrading & validating locally

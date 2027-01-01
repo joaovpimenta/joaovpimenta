@@ -19,14 +19,14 @@ Antes de implementar ou abrir Pull Requests neste repositório, verifique sempre
    - Mantenha a complexidade ciclomática dentro do limite do projeto (`QLTY_MAX_CYCLOMATIC`, padrão `<= 10`) e evite aninhamento profundo, duplicação de código e funções monolíticas.
    - Quando o repositório usar Qlty CLI, valide localmente antes do push com `QLTY_TELEMETRY=off qlty check` (e `qlty smells` / `qlty metrics`).
 3. **Segurança e Supply-Chain:**
-   - **Zero segredos** no código, logs, fixtures ou histórico (Gitleaks sinaliza possíveis exposições).
+   - **Zero segredos** no código, nos logs, nas fixtures e no histórico. **Qualquer achado do Gitleaks deve bloquear o merge**, inclusive em `report-only` ou com o plugin marcado como informativo.
    - Não reduza permissões/travas de segurança, não afrouxe regras de CI/workflows e não adicione serviços pagos ou telemetria.
    - GitHub Actions devem ser pinadas por SHA completo.
 4. **Issues e Pull Requests:**
    - Preencha `Type` (exatamente 1) e `Areas` (1 ou mais) conforme a taxonomia canônica (`type:*`, `area:*`).
    - Mantenha PRs focados, com resumo claro do impacto e dos testes executados.
 
-O perfil `shell-static` desativa por padrão a cobertura, as métricas e o limite ciclomático. Em `report-only`, os achados são informativos. Erros de configuração ou de execução ainda reprovam a verificação.
+O perfil `shell-static` desativa por padrão a cobertura, as métricas e o limite ciclomático. Em `report-only`, os demais achados são informativos e erros de configuração ou execução reprovam a verificação. O bloqueio de segredos no merge depende do scanner ativo, de uma versão do avaliador que aplique essa regra e da verificação obrigatória na branch de destino.
 
 **Alcance da mudança (blast radius)** — o impacto inclui os consumidores do trecho alterado e o comportamento que pode mudar para cada um. Por exemplo, uma regra compartilhada pode bloquear os PRs dos projetos que a usam. Reverter o código pode exigir uma etapa separada para recuperar dados ou artefatos já distribuídos.
 <!-- development-hq:end -->

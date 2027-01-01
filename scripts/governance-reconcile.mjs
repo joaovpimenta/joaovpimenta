@@ -14,6 +14,7 @@ import {
   normalizeTopics,
   reconcileAgentsMd,
   resolveRequiredStatusChecks,
+  rulesetMatches,
   shouldGovernRepo,
 } from './governance-policy.mjs';
 
@@ -555,53 +556,63 @@ async function ensureQualityVariables(repo, context) {
 }
 
 async function ensureRepoSettingsAndRuleset(repo, context) {
-  const needsRepoPatch =
-    repo.delete_branch_on_merge !== true ||
-    repo.allow_auto_merge !== true ||
-    repo.allow_squash_merge !== true;
-
-  if (needsRepoPatch) {
+  const settings = {
+    delete_branch_on_merge: true,
+    allow_auto_merge: true,
+    allow_squash_merge: true,
+  };
+  if (Object.keys(settings).some((key) => repo[key] !== settings[key])) {
     counters.repoSettingsUpdated++;
-    if (!dryRun) {
-      const patchBody = {
-        delete_branch_on_merge: true,
-        allow_auto_merge: true,
-        allow_squash_merge: true,
-      };
-      if (!repo.private) {
-        patchBody.security_and_analysis = {
-          secret_scanning: { status: 'enabled' },
-          secret_scanning_push_protection: { status: 'enabled' },
-        };
-      }
-      const res = await request(`/repos/${repo.full_name}`, {
-        method: 'PATCH',
-        body: patchBody,
-      });
-      if (res.status === 422 && patchBody.security_and_analysis) {
-        delete patchBody.security_and_analysis;
-        await rest(`/repos/${repo.full_name}`, { method: 'PATCH', body: patchBody });
-      } else if (!res.ok && res.status !== 403) {
-        throw new SafeError(`Repository settings update failed (${res.status}).`);
-      }
-    }
+    if (!dryRun) await applyRepoSettings(repo, settings);
   }
 
-  // Dependabot vulnerability alerts + automated security fixes (free on public and private repos).
-  if (!dryRun) {
-    const alertsRes = await request(`/repos/${repo.full_name}/vulnerability-alerts`, { method: 'PUT' });
-    if (alertsRes.ok) counters.securityFeaturesEnabled++;
-    const fixesRes = await request(`/repos/${repo.full_name}/automated-security-fixes`, { method: 'PUT' });
-    if (fixesRes.ok) counters.securityFeaturesEnabled++;
-  }
+  if (!dryRun) await enableDependabotSecurity(repo);
 
   if (!syncRulesets || context.topics.has(TOPIC_NO_RULESET)) {
     counters.rulesetsPlanSkipped++;
     return;
   }
 
-  const listRes = await request(`/repos/${repo.full_name}/rulesets?includes_parents=false`);
-  if (listRes.status === 403 || listRes.status === 404) {
+  const isController = repo.full_name.toLowerCase() === CONTROLLER_FULL_NAME;
+  try {
+    await ensureMainRuleset(repo, context, isController);
+  } catch (error) {
+    // Reconciliation continues for other repositories. A missing HQ gate must fail the sync.
+    if (isController) process.exitCode = 1;
+    throw error;
+  }
+}
+
+async function enableDependabotSecurity(repo) {
+  for (const feature of ['vulnerability-alerts', 'automated-security-fixes']) {
+    const res = await request(`/repos/${repo.full_name}/${feature}`, { method: 'PUT' });
+    if (res.ok) counters.securityFeaturesEnabled++;
+  }
+}
+
+async function applyRepoSettings(repo, patchBody) {
+  if (!repo.private) {
+    patchBody.security_and_analysis = {
+      secret_scanning: { status: 'enabled' },
+      secret_scanning_push_protection: { status: 'enabled' },
+    };
+  }
+  const res = await request(`/repos/${repo.full_name}`, {
+    method: 'PATCH',
+    body: patchBody,
+  });
+  if (res.status === 422 && patchBody.security_and_analysis) {
+    delete patchBody.security_and_analysis;
+    await rest(`/repos/${repo.full_name}`, { method: 'PATCH', body: patchBody });
+  } else if (!res.ok && res.status !== 403) {
+    throw new SafeError(`Repository settings update failed (${res.status}).`);
+  }
+}
+
+async function ensureMainRuleset(repo, context, isController) {
+  const path = `/repos/${repo.full_name}/rulesets`;
+  const listRes = await request(`${path}?includes_parents=false`);
+  if (!isController && [403, 404].includes(listRes.status)) {
     counters.rulesetsPlanSkipped++;
     return;
   }
@@ -611,67 +622,37 @@ async function ensureRepoSettingsAndRuleset(repo, context) {
 
   const rulesets = await listRes.json();
   const existing = (Array.isArray(rulesets) ? rulesets : []).find((r) => r.name === MAIN_RULESET_NAME);
-  const requiredChecks = resolveRequiredStatusChecks({
-    hasQltyConfig: context.hasQltyConfig,
-    existingVars: context.existingVars || {},
+  const desired = buildMainBranchRulesetPayload({
+    isController,
+    requiredChecks: resolveRequiredStatusChecks({
+      hasQltyConfig: context.hasQltyConfig,
+      existingVars: context.existingVars || {},
+    }),
   });
-  const desired = buildMainBranchRulesetPayload({ name: MAIN_RULESET_NAME, requiredChecks });
 
-  if (!existing) {
+  if (existing) {
+    const current = await rest(`${path}/${existing.id}`);
+    if (rulesetMatches(current, desired)) return;
+    counters.rulesetsUpdated++;
+  } else {
     counters.rulesetsCreated++;
-    if (dryRun) return;
-    const createRes = await request(`/repos/${repo.full_name}/rulesets`, {
-      method: 'POST',
-      body: desired,
-    });
-    if (createRes.status === 403 || createRes.status === 422) {
-      counters.rulesetsPlanSkipped++;
-      return;
-    }
-    if (!createRes.ok) {
-      throw new SafeError(`Ruleset create failed (${createRes.status}).`);
-    }
-    return;
   }
-
-  // Fetch full ruleset details to compare before updating.
-  const fullExisting = await rest(`/repos/${repo.full_name}/rulesets/${existing.id}`);
-  if (rulesetMatches(fullExisting, desired)) return;
-
-  counters.rulesetsUpdated++;
   if (dryRun) return;
-  const updateRes = await request(`/repos/${repo.full_name}/rulesets/${existing.id}`, {
-    method: 'PUT',
+  await writeMainRuleset(path, existing, desired, isController);
+}
+
+async function writeMainRuleset(path, existing, desired, isController) {
+  const response = await request(existing ? `${path}/${existing.id}` : path, {
+    method: existing ? 'PUT' : 'POST',
     body: desired,
   });
-  if (updateRes.status === 403 || updateRes.status === 422) {
+  if (!isController && [403, 422].includes(response.status)) {
     counters.rulesetsPlanSkipped++;
     return;
   }
-  if (!updateRes.ok) {
-    throw new SafeError(`Ruleset update failed (${updateRes.status}).`);
+  if (!response.ok) {
+    throw new SafeError(`Ruleset ${existing ? 'update' : 'create'} failed (${response.status}).`);
   }
-}
-
-function rulesetMatches(existing, desired) {
-  if (!existing) return false;
-  if (existing.enforcement !== desired.enforcement) return false;
-  const existingTypes = (existing.rules || []).map((r) => r.type).sort();
-  const desiredTypes = (desired.rules || []).map((r) => r.type).sort();
-  if (JSON.stringify(existingTypes) !== JSON.stringify(desiredTypes)) return false;
-
-  const existingChecks = (
-    existing.rules?.find((r) => r.type === 'required_status_checks')?.parameters?.required_status_checks || []
-  )
-    .map((c) => c.context)
-    .sort();
-  const desiredChecks = (
-    desired.rules?.find((r) => r.type === 'required_status_checks')?.parameters?.required_status_checks || []
-  )
-    .map((c) => c.context)
-    .sort();
-
-  return JSON.stringify(existingChecks) === JSON.stringify(desiredChecks);
 }
 
 async function ensureLabels(repo) {

@@ -668,39 +668,40 @@ export function mergeJunitReports(reports) {
 // ---------------------------------------------------------------------------
 
 export function classifyFinding(finding, options = {}) {
-  const enforcement = options.enforcement || 'standard';
-  const advisoryPlugins = options.advisoryPlugins || new Set();
-  const blockSmells = Boolean(options.blockSmells);
-
-  if (enforcement === 'report-only') {
-    return { blocking: false, reason: 'report-only mode' };
-  }
-
   if (finding.isSecret) {
     return { blocking: true, reason: 'exposed secret finding' };
   }
 
-  if (advisoryPlugins.has(finding.plugin) || ALWAYS_ADVISORY_PLUGINS.has(finding.plugin)) {
+  const enforcement = options.enforcement || 'standard';
+  if (enforcement === 'report-only') {
+    return { blocking: false, reason: 'report-only mode' };
+  }
+
+  if (options.advisoryPlugins?.has(finding.plugin) || ALWAYS_ADVISORY_PLUGINS.has(finding.plugin)) {
     return { blocking: false, reason: `advisory plugin (${finding.plugin})` };
   }
 
   if (finding.plugin === 'qlty') {
-    const shouldBlockSmell = (blockSmells || enforcement === 'strict') && DEFAULT_SMELL_BLOCK_RULES.has(finding.ruleId);
+    const shouldBlockSmell = (Boolean(options.blockSmells) || enforcement === 'strict') && DEFAULT_SMELL_BLOCK_RULES.has(finding.ruleId);
     return {
       blocking: shouldBlockSmell,
       reason: shouldBlockSmell ? 'maintainability smell gate' : 'advisory maintainability smell',
     };
   }
 
-  if (finding.level === 'error') {
+  return classifySeverity(finding.level, enforcement);
+}
+
+function classifySeverity(level, enforcement) {
+  if (level === 'error') {
     return { blocking: true, reason: 'high-confidence error finding' };
   }
 
-  if (enforcement === 'strict' && finding.level === 'warning') {
+  if (enforcement === 'strict' && level === 'warning') {
     return { blocking: true, reason: 'strict mode warning finding' };
   }
 
-  return { blocking: false, reason: `non-blocking ${finding.level} finding` };
+  return { blocking: false, reason: `non-blocking ${level} finding` };
 }
 
 export function evaluateQualityGate(input) {

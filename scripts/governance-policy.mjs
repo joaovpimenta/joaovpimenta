@@ -4,6 +4,7 @@ export const AGENTS_START_MARKER = '<!-- development-hq:start -->';
 export const AGENTS_END_MARKER = '<!-- development-hq:end -->';
 export const GOVERNANCE_SYNC_BRANCH = 'chore/governance-sync';
 export const MAIN_RULESET_NAME = 'development-hq-main-protection';
+const GITHUB_ACTIONS_APP_ID = 15368;
 
 export const TOPIC_IGNORE = 'governance-ignore';
 export const TOPIC_MANAGED = 'governance-managed';
@@ -395,6 +396,7 @@ export function resolveRequiredStatusChecks({ hasQltyConfig = false, existingVar
 export function buildMainBranchRulesetPayload({
   name = MAIN_RULESET_NAME,
   requiredChecks = [],
+  isController = false,
 } = {}) {
   const rules = [
     { type: 'deletion' },
@@ -411,13 +413,20 @@ export function buildMainBranchRulesetPayload({
     },
   ];
 
-  if (Array.isArray(requiredChecks) && requiredChecks.length > 0) {
+  const checks = new Map();
+  for (const context of Array.isArray(requiredChecks) ? requiredChecks : []) {
+    checks.set(context, { context });
+  }
+  if (isController) {
+    checks.set('gitleaks', { context: 'gitleaks', integration_id: GITHUB_ACTIONS_APP_ID });
+  }
+  if (checks.size > 0) {
     rules.push({
       type: 'required_status_checks',
       parameters: {
         strict_required_status_checks_policy: false,
         do_not_enforce_on_create: false,
-        required_status_checks: requiredChecks.map((context) => ({ context })),
+        required_status_checks: [...checks.values()],
       },
     });
   }
@@ -434,4 +443,25 @@ export function buildMainBranchRulesetPayload({
     },
     rules,
   };
+}
+
+function statusChecks(ruleset) {
+  const rule = ruleset.rules?.find((entry) => entry.type === 'required_status_checks');
+  return rule?.parameters?.required_status_checks ?? [];
+}
+
+function statusChecksMatch(live, expected) {
+  if (live.length !== expected.length) return false;
+  return expected.every(({ context, integration_id }) =>
+    live.some((check) => check.context === context &&
+      (integration_id == null || check.integration_id === integration_id)),
+  );
+}
+
+export function rulesetMatches(existing, desired) {
+  if (!existing || existing.enforcement !== desired.enforcement) return false;
+  const existingTypes = (existing.rules || []).map((r) => r.type).sort();
+  const desiredTypes = (desired.rules || []).map((r) => r.type).sort();
+  if (JSON.stringify(existingTypes) !== JSON.stringify(desiredTypes)) return false;
+  return statusChecksMatch(statusChecks(existing), statusChecks(desired));
 }

@@ -12,6 +12,7 @@ import {
   isSensitivePath,
   reconcileAgentsMd,
   resolveRequiredStatusChecks,
+  rulesetMatches,
   shouldGovernRepo,
 } from './governance-policy.mjs';
 
@@ -228,4 +229,35 @@ test('buildMainBranchRulesetPayload and resolveRequiredStatusChecks produce solo
     checksRule.parameters.required_status_checks.map((c) => c.context),
     ['ci-gate', 'qlty-quality'],
   );
+});
+
+test('only the HQ ruleset requires the GitHub Actions gitleaks check independently of Qlty', () => {
+  const gitleaks = { context: 'gitleaks', integration_id: 15368 };
+  function checks(isController, setting) {
+    const requiredChecks = resolveRequiredStatusChecks({ existingVars: { QLTY_REQUIRED_CHECKS: setting } });
+    const { rules } = buildMainBranchRulesetPayload({ isController, requiredChecks });
+    return rules.find((rule) => rule.type === 'required_status_checks')?.parameters.required_status_checks ?? [];
+  }
+
+  assert.deepEqual(checks(true), [gitleaks]);
+  assert.deepEqual(checks(true, 'none'), [gitleaks]);
+  assert.deepEqual(checks(true, 'build,gitleaks'), [{ context: 'build' }, gitleaks]);
+  assert.deepEqual(checks(true, 'build'), [{ context: 'build' }, gitleaks]);
+  assert.deepEqual(checks(false, 'none'), []);
+  assert.deepEqual(checks(false, 'build'), [{ context: 'build' }]);
+});
+
+test('HQ sync corrects a missing or wrong source for gitleaks without rewriting equivalent rules', () => {
+  const desired = buildMainBranchRulesetPayload({ isController: true, requiredChecks: ['build'] });
+  const live = structuredClone(desired);
+  const checks = live.rules.find((rule) => rule.type === 'required_status_checks').parameters.required_status_checks;
+  checks.reverse();
+  checks.find((check) => check.context === 'build').integration_id = null;
+  assert.equal(rulesetMatches(live, desired), true);
+
+  const scan = checks.find((check) => check.context === 'gitleaks');
+  delete scan.integration_id;
+  assert.equal(rulesetMatches(live, desired), false);
+  scan.integration_id = 42;
+  assert.equal(rulesetMatches(live, desired), false);
 });
